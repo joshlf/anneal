@@ -891,9 +891,45 @@ private theorem findContainerElemTyWithKind?_kind₂ {ly : LayoutTable} {ld : Li
     · split at hf
       · exact ih hf
       · split at hf
-        · injection hf with h1; rw [← h1]
+        · split at hf
+          · split at hf
+            · exact ih hf
+            · injection hf with h1; rw [← h1]
+          · exact ih hf
         · exact ih hf
     · exact ih hf
+
+private theorem findDeclOrContainerElemTyWithKind?_prim_kind₂ {ld : List LocalDecl}
+    {ly : LayoutTable} {pk : RigidTy}
+    (h : IsPrimScalarTy { kind := pk, layoutIdx := 0 }) {dTy : Ty}
+    (hf : findDeclOrContainerElemTyWithKind? ld ly pk = some dTy) :
+    dTy.kind = pk := by
+  unfold findDeclOrContainerElemTyWithKind? at hf
+  cases hAmb : kindHasAmbiguousLayout ld ly pk with
+  | true => rw [hAmb] at hf; cases hf
+  | false =>
+    rw [hAmb] at hf
+    dsimp only [] at hf
+    cases hf1 : findDeclTyWithKind? ld pk with
+    | none =>
+      rw [hf1] at hf
+      exact findContainerElemTyWithKind?_kind₂ hf
+    | some dt =>
+      rw [hf1] at hf
+      dsimp only [] at hf
+      have hdk := findDeclTyWithKind?_prim_kind₂ h hf1
+      cases hl : LayoutTable.lookup ly dt.layoutIdx with
+      | none =>
+        rw [hl] at hf
+        injection hf with h1; rw [← h1]; exact hdk
+      | some l =>
+        rw [hl] at hf
+        dsimp only [] at hf
+        cases hph : layoutHasParamPlaceholder ly l with
+        | true => rw [hph] at hf; cases hf
+        | false =>
+          rw [hph] at hf
+          injection hf with h1; rw [← h1]; exact hdk
 
 theorem placeTyResolved_deref_safeRef_prim
     {ld : List LocalDecl} {layouts : LayoutTable} {refIdx : Local} {refDecl : LocalDecl}
@@ -919,23 +955,15 @@ theorem placeTyResolved_deref_safeRef_prim
   rw [hdecl]
   unfold resolveProjectedTyResolved pointeeTyOf
   dsimp only []
-  unfold findDeclOrContainerElemTyWithKind?
-  cases hf1 : findDeclTyWithKind? ld pk with
-  | some dTy =>
-    dsimp only []
-    exact ⟨dTy, rfl, findDeclTyWithKind?_prim_kind₂ hprim hf1⟩
-  | none =>
-    dsimp only []
-    cases hf2 : findContainerElemTyWithKind? layouts ld pk with
-    | some dTy =>
-      dsimp only []
-      exact ⟨dTy, rfl, findContainerElemTyWithKind?_kind₂ hf2⟩
-    | none =>
-      dsimp only []
-      refine ⟨_, rfl, ?_⟩
-      split
-      · split <;> rfl
-      · rfl
+  split
+  · exact ⟨_, rfl, rfl⟩
+  · split
+    · exact ⟨_, rfl, rfl⟩
+    · cases hf : findDeclOrContainerElemTyWithKind? ld layouts pk with
+      | some dTy =>
+        exact ⟨dTy, rfl, findDeclOrContainerElemTyWithKind?_prim_kind₂ hprim hf⟩
+      | none =>
+        exact ⟨_, rfl, rfl⟩
 
 theorem StateRelLM3_2.alloc_target_init_scalar
     {body : CapturedMir} {s : MachineState} {m : AnnealStepState}
@@ -5576,7 +5604,8 @@ theorem step_safeRef_deref_write_simulation_explicit
       rw [evalRvalue_use_scalarOperand_eq_lm3_2 hstate hframes hop_tf, hop_ok]
       dsimp only [evalPlaceWrite, writePlaceValue]
       rw [hprot, hstack]; dsimp only []
-      rcases hbad with hs | hs | ⟨_, hs⟩ <;> rw [hslot_r, hs, hcaller]
+      rcases hbad with hs | hs | ⟨_, hs⟩ <;>
+        simp [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r, hs, hcaller]
   rcases hloc_r.ref_immediate_cases href_ty (himm_r mls_r hmls_r) with
     ⟨hsr_dead, hmr_dead⟩ | ⟨hsr_un, hmr_un⟩ |
     ⟨sc_r, msc_r, hsr_sc, hsz8_r, hrel_r, hmr_sc⟩ |
@@ -5664,24 +5693,30 @@ theorem step_safeRef_deref_write_simulation_explicit
       have ha_ub : evalStmt s ⟨.assign ⟨refIdx, .cons .deref .nil⟩ (.use op), span⟩
           body.localDecls body.layouts = MirStepNode.fail .ub := by
         rcases evalOperand_scalar_lm3_2_simulation hstate hframes hop_tf hval_prim none with
-          ⟨_, _, hop_ub, _⟩ | ⟨_, _, _, hop_ok, _, _, _, _⟩
+          ⟨_, _, hop_ub, _⟩ | ⟨sc, _, _, hop_ok, _, _, _, _⟩
         · unfold evalStmt; dsimp only []
           rw [evalRvalue_use_scalarOperand_eq_lm3_2 hstate hframes hop_tf, hop_ub]
-        · unfold evalStmt; dsimp only []
+        · have hw_ub : writePlaceValue s.frame.locals s.memory.borrows ⟨refIdx, .cons .deref .nil⟩
+              (.scalar sc) body.localDecls body.layouts = .ub := by
+            cases hld : body.localDecls with
+            | nil => rw [hld] at hdecl_ref; cases hdecl_ref
+            | cons d₀ ds =>
+              unfold writePlaceValue; dsimp only []
+              rw [hslot_r]; dsimp only []; rw [hbor_look]
+              dsimp only [AllocMapEntry.toBorrowEntry, activeFrameTargetLocals?]
+              cases hp : e.perm <;> first
+                | rfl
+                | (dsimp only []
+                   unfold writeStackThinPtrTypedDeref
+                   dsimp only [stripTransparentProjections]
+                   rw [hslot_t, ht_dead]
+                   dsimp only []
+                   split <;> rfl)
+          unfold evalStmt; dsimp only []
           rw [evalRvalue_use_scalarOperand_eq_lm3_2 hstate hframes hop_tf, hop_ok]
-          dsimp only [evalPlaceWrite]; rw [hprot, hstack]; dsimp only []
-          cases hld : body.localDecls with
-          | nil => rw [hld] at hdecl_ref; cases hdecl_ref
-          | cons d₀ ds =>
-            unfold writePlaceValue; dsimp only []
-            rw [hslot_r]; dsimp only []; rw [hbor_look]
-            dsimp only [AllocMapEntry.toBorrowEntry, activeFrameTargetLocals?]
-            cases hp : e.perm <;> first | (rw [hcaller]; done) | (
-              unfold writeStackThinPtrTypedDeref
-              dsimp only []
-              rw [hslot_t, ht_dead]
-              dsimp only []
-              cases Bool.and _ _ <;> rw [hcaller])
+          dsimp only [evalPlaceWrite]; rw [hprot, hstack, hw_ub]
+          dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+          rw [hslot_r]; dsimp only []; rw [hbor_look]; dsimp only []; rw [hcaller]
       have hm_err : Miri.Interpreter.Step.evalStatement
           (annealStepHooks body.localDecls body.layouts) ()
           (translateStmt ⟨.assign ⟨refIdx, .cons .deref .nil⟩ (.use op), span⟩) m =
@@ -6983,7 +7018,33 @@ private theorem spliceSubValueAtByteOffset_scalar_oob_none
     spliceSubValueAtByteOffset? localDecls targetDecls layouts subTyOpt
       (.scalar oldSc) offsetBytes accTyOpt (.scalar wSc) = none := by
   unfold spliceSubValueAtByteOffset?
-  dsimp only [encodeUntypedValueToBytes, encodeScalarBytes, defaultCodecFuel]
+  dsimp only [encodeSplicePatchBytes?, encodeUntypedValueToBytes, encodeScalarBytes, defaultCodecFuel]
+  cases hb0 : Nat.beq wSc.sizeBytes 0
+  · dsimp only []
+    have hlen_old : (encodeLittleEndianBytes oldSc.bits oldSc.sizeBytes none).length =
+        oldSc.sizeBytes :=
+      encodeLittleEndianBytes_length₂ oldSc.bits oldSc.sizeBytes none
+    have hlen_w : (encodeLittleEndianBytes wSc.bits wSc.sizeBytes none).length =
+        wSc.sizeBytes :=
+      encodeLittleEndianBytes_length₂ wSc.bits wSc.sizeBytes none
+    have hw_ne : encodeLittleEndianBytes wSc.bits wSc.sizeBytes none ≠ [] := by
+      intro hnil
+      have hlen0 : (encodeLittleEndianBytes wSc.bits wSc.sizeBytes none).length = 0 := by
+        rw [hnil]; rfl
+      rw [hlen_w] at hlen0
+      rw [hlen0] at hb0
+      cases hb0
+    rw [writeAbstractBytesAt_none_of_lt _ _ _ hw_ne (by rw [hlen_old, hlen_w]; exact hoob)]
+  · rfl
+
+private theorem isInBoundsPartialProvSplice_scalar_oob_false₂
+    (localDecls targetDecls : List LocalDecl) (layouts : LayoutTable)
+    (subTyOpt accTyOpt : Option Ty) (oldSc wSc : MirAst.ScalarInt) (offsetBytes : Nat)
+    (hoob : oldSc.sizeBytes < offsetBytes + wSc.sizeBytes) :
+    isInBoundsPartialProvSplice localDecls targetDecls layouts subTyOpt
+      (.scalar oldSc) offsetBytes accTyOpt (.scalar wSc) = false := by
+  unfold isInBoundsPartialProvSplice
+  dsimp only [encodeSplicePatchBytes?, encodeUntypedValueToBytes, encodeScalarBytes, defaultCodecFuel]
   cases hb0 : Nat.beq wSc.sizeBytes 0
   · dsimp only []
     have hlen_old : (encodeLittleEndianBytes oldSc.bits oldSc.sizeBytes none).length =
@@ -7495,6 +7556,13 @@ private theorem step_safeRef_deref_write_oob_both_ub
               dsimp only [readProjectedForLocal, readProjectedValue]
               rw [spliceSubValueAtByteOffset_scalar_oob_none _ _ _ _ _ sc_a sc
                 ptrVal.offsetBytes hoob_sc]
+              have hrAcc_def : resolveTyWithLocalDecls body.localDecls body.layouts accTy = rAccTy := rfl
+              try rw [hrAcc_def]
+              rcases rAccTy with ⟨rak, rali⟩
+              rcases hrAcc_prim with hk | hk | ⟨_, hk⟩ | ⟨_, hk⟩ <;>
+                (dsimp only at hk; subst hk; dsimp only [];
+                 rw [isInBoundsPartialProvSplice_scalar_oob_false₂ _ _ _ _ _ sc_a sc
+                   ptrVal.offsetBytes hoob_sc])
             | some pr =>
               have hpr_eq : pr = (.nil, 0) ∧ ptrVal.offsetBytes = 0 := by
                 unfold resolveStackThinPtrTargetProjWithResidual? at hres
@@ -7517,12 +7585,14 @@ private theorem step_safeRef_deref_write_oob_both_ub
               dsimp only [readProjectedForLocal, readProjectedValue]
               have hspl0 : spliceScalarSlice? sc_a 0 sc = none := by
                 rw [← hoff0]; exact hspl_none
+              have hoob_sc0 : sc_a.sizeBytes < 0 + sc.sizeBytes := by
+                rw [← hoff0]; exact hoob_sc
               have hrAcc_def : resolveTyWithLocalDecls body.localDecls body.layouts accTy = rAccTy := rfl
               rw [hrAcc_def]
               rcases rAccTy with ⟨rak, rali⟩
               rcases hrAcc_prim with hk | hk | ⟨_, hk⟩ | ⟨_, hk⟩ <;>
-                dsimp only at hk <;> subst hk <;>
-                simp only [hspl0]
+                (dsimp only at hk; subst hk; simp only [hspl0];
+                 rw [isInBoundsPartialProvSplice_scalar_oob_false₂ _ _ _ _ _ sc_a sc 0 hoob_sc0])
         unfold writePlaceValue
         dsimp only []
         rw [← hd_eq]
@@ -7536,7 +7606,9 @@ private theorem step_safeRef_deref_write_oob_both_ub
     simp only [hbb, hstmt]
     unfold evalStmt; dsimp only []
     rw [evalRvalue_use_scalarOperand_eq_lm3_2 hstate hframes (hop tf hframes), hop_ok]
-    dsimp only [evalPlaceWrite]; rw [hprot, hstack, hw_ub, hcaller]
+    dsimp only [evalPlaceWrite]; rw [hprot, hstack, hw_ub]
+    dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+    rw [hslot_r]; dsimp only []; rw [hlookup]; dsimp only []; rw [hcaller]
   · have himm_r := himm_ref tf hframes
     have hlive_a0 : get? s.frame.locals e.localIdx ≠ some .dead :=
       fun hd => hsl_ne (Option.some.inj (hsl_a.symm.trans hd))
@@ -8015,7 +8087,9 @@ private theorem step_safeRef_deref_write_misaligned_both_ub
       simp only [hbb, hstmt]
       unfold evalStmt; dsimp only []
       rw [evalRvalue_use_scalarOperand_eq_lm3_2 hstate hframes (hop tf hframes), hop_ok]
-      dsimp only [evalPlaceWrite]; rw [hprot, hstack, hw_ub, hcaller]
+      dsimp only [evalPlaceWrite]; rw [hprot, hstack, hw_ub]
+      dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+      rw [hslot_r]; dsimp only []; rw [hlookup]; dsimp only []; rw [hcaller]
   · have hlive_a0 : get? s.frame.locals e.localIdx ≠ some .dead :=
       fun hd => hsl_ne (Option.some.inj (hsl_a.symm.trans hd))
     have hm_stmt := evalStatement_assign_use_eq body.localDecls body.layouts
@@ -8174,7 +8248,8 @@ theorem step_safeRef_deref_write_perm_divergence
     dsimp only [evalPlaceWrite, writePlaceValue]
     rw [hprot, hstack]; dsimp only []
     cases body.localDecls <;>
-    · simp only [hslot_r, hlookup, AllocMapEntry.toBorrowEntry, activeFrameTargetLocals?]
+    · simp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r, hlookup,
+        AllocMapEntry.toBorrowEntry, activeFrameTargetLocals?]
       rcases hperm with hp | hp <;> simp [hp, hcaller]
   · have himm_r := himm_ref tf hframes
     have hm_stmt := evalStatement_assign_use_eq body.localDecls body.layouts
@@ -11945,36 +12020,42 @@ theorem step_safeRef_deref_write_tree_simulation
         rw [hs_step]; unfold evalStmt; dsimp only []
         rw [hrv_s, hop_eq.trans hop_res]; dsimp only [evalPlaceWrite]
         rw [hprot, hstack, hcaller]; unfold writePlaceValue; dsimp only []
-        cases body.localDecls <;> simp only [hslot_r_s, hsr]
+        cases body.localDecls <;>
+          simp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr]
       have ha_e : stepMirFn body s_e = .fail .ub := by
         rw [he_step]; unfold evalStmt; rw [hfe]; dsimp only []
         rw [hrv_e, hop_res]; dsimp only [evalPlaceWrite]
         rw [hprot_e, hstack_e, hcaller_e]; unfold writePlaceValue; dsimp only []
-        cases body.localDecls <;> simp only [hslot_r_s, hsr]
+        cases body.localDecls <;>
+          simp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr]
       rw [ha_e] at hsim; rw [ha_s]
       cases hsim with | ub m' msg => exact .ub _ m' msg
     · have ha_s : stepMirFn body s = .fail .ub := by
         rw [hs_step]; unfold evalStmt; dsimp only []
         rw [hrv_s, hop_eq.trans hop_res]; dsimp only [evalPlaceWrite]
         rw [hprot, hstack, hcaller]; unfold writePlaceValue; dsimp only []
-        cases body.localDecls <;> simp only [hslot_r_s, hsr]
+        cases body.localDecls <;>
+          simp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr]
       have ha_e : stepMirFn body s_e = .fail .ub := by
         rw [he_step]; unfold evalStmt; rw [hfe]; dsimp only []
         rw [hrv_e, hop_res]; dsimp only [evalPlaceWrite]
         rw [hprot_e, hstack_e, hcaller_e]; unfold writePlaceValue; dsimp only []
-        cases body.localDecls <;> simp only [hslot_r_s, hsr]
+        cases body.localDecls <;>
+          simp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr]
       rw [ha_e] at hsim; rw [ha_s]
       cases hsim with | ub m' msg => exact .ub _ m' msg
     · have ha_s : stepMirFn body s = .fail .ub := by
         rw [hs_step]; unfold evalStmt; dsimp only []
         rw [hrv_s, hop_eq.trans hop_res]; dsimp only [evalPlaceWrite]
         rw [hprot, hstack, hcaller]; unfold writePlaceValue; dsimp only []
-        cases body.localDecls <;> simp only [hslot_r_s, hsr]
+        cases body.localDecls <;>
+          simp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr]
       have ha_e : stepMirFn body s_e = .fail .ub := by
         rw [he_step]; unfold evalStmt; rw [hfe]; dsimp only []
         rw [hrv_e, hop_res]; dsimp only [evalPlaceWrite]
         rw [hprot_e, hstack_e, hcaller_e]; unfold writePlaceValue; dsimp only []
-        cases body.localDecls <;> simp only [hslot_r_s, hsr]
+        cases body.localDecls <;>
+          simp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr]
       rw [ha_e] at hsim; rw [ha_s]
       cases hsim with | ub m' msg => exact .ub _ m' msg
     · have hsr_full : get? s.frame.locals refIdx = some (.init (.ptr ptrVal 8)) :=
@@ -11989,14 +12070,40 @@ theorem step_safeRef_deref_write_tree_simulation
       cases hwp_res : writePlaceValue s.frame.locals s_e.memory.borrows ⟨refIdx, .cons .deref .nil⟩ val
           body.localDecls body.layouts with
       | ub =>
+        obtain ⟨_, _, _, _, _, _, ⟨e_am, he_am, htag_am, _⟩⟩ := hptrRel
+        obtain ⟨e, he, rfl⟩ := List.mem_map.mp he_am
+        have hlook_e : lookupBorrow s_e.memory.borrows ptrVal.tag =
+            some e.toAllocMapEntry.toBorrowEntry := by
+          rw [← htag_am]; exact (halloc_e.borrow_sync e.toAllocMapEntry he_am).2
+        have hlook_s_aux : ∀ (tm : List ReborrowMapEntry), e ∈ tm →
+            ∃ be, lookupBorrow (tm.map ReborrowMapEntry.toBorrowEntry) e.tag = some be := by
+          intro tm hmem
+          induction tm with
+          | nil => cases hmem
+          | cons hd tl ih =>
+            dsimp only [List.map, lookupBorrow, ReborrowMapEntry.toBorrowEntry]
+            cases hbeq : Nat.beq hd.tag e.tag
+            · cases hmem with
+              | head =>
+                have hrefl : Nat.beq e.tag e.tag = true := by simp
+                rw [hbeq] at hrefl; cases hrefl
+              | tail _ ht => exact ih ht
+            · exact ⟨hd.toBorrowEntry, rfl⟩
+        obtain ⟨be_s, hlook_s⟩ := hlook_s_aux treeMap he
+        have htag_e : e.tag = ptrVal.tag := htag_am
+        rw [← hbor_s, htag_e] at hlook_s
         have ha_s : stepMirFn body s = .fail .ub := by
           rw [hs_step]; unfold evalStmt; dsimp only []
           rw [hrv_s, hop_eq.trans hop_res]; dsimp only [evalPlaceWrite]
-          rw [hprot, hstack]; dsimp only []; rw [hwp_eq.trans hwp_res, hcaller]
+          rw [hprot, hstack]; dsimp only []; rw [hwp_eq.trans hwp_res]
+          dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+          rw [hsr_full]; dsimp only []; rw [hlook_s]; dsimp only []; rw [hcaller]
         have ha_e : stepMirFn body s_e = .fail .ub := by
           rw [he_step]; unfold evalStmt; rw [hfe]; dsimp only []
           rw [hrv_e, hop_res]; dsimp only [evalPlaceWrite]
-          rw [hprot_e, hstack_e]; dsimp only []; rw [hwp_res, hcaller_e]
+          rw [hprot_e, hstack_e]; dsimp only []; rw [hwp_res]
+          dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+          rw [hsr_full]; dsimp only []; rw [hlook_e]; dsimp only []; rw [hcaller_e]
         rw [ha_e] at hsim; rw [ha_s]
         cases hsim with | ub m' msg => exact .ub _ m' msg
       | unsupported =>

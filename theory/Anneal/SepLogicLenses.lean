@@ -3560,11 +3560,17 @@ theorem LiftDerefWrite.evalStmt_field_eq
           s.memory.borrows s.memory.borrows _ _ _
           hExcl.ancestors_active_or_disabled
   refine ⟨hLen₁, ?_⟩
+  have hZstFalse :
+      zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
+        { local_ := ptrLoc, projection := [.deref, .field fieldIdx fieldTy] } fieldVal
+        localDecls layouts = false := rfl
   unfold evalStmt
   dsimp only
   rw [hEnv, hEvalRv]
   dsimp only
   rw [hInv.callStack_nil, hEvalPlaceWriteUb]
+  dsimp only
+  rw [hZstFalse]
   dsimp only
   cases hCL : s.memory.callerLocals with
   | nil => rw [hCL] at hCaller; nomatch hCaller
@@ -3777,11 +3783,20 @@ theorem LiftDerefWrite.evalStmt_eq
             s.memory.borrows s.memory.borrows _ _ _
             hExcl.ancestors_active_or_disabled
     refine ⟨rp, oldVal, newVal, hLookVal, rfl, hLen₁, ?_⟩
+    have hZstFalse :
+        zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
+          { local_ := ptrLoc, projection := [.deref] } newVal localDecls layouts = false := by
+      unfold zeroSizedNonBorrowDerefWriteOk
+      simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+        _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr
+      simp [stripTransparentProjections, hGetPtr, ProvenancePtr.tag, hLookB]
     unfold evalStmt
     dsimp only
     rw [hEnv, hEvalRv]
     dsimp only
     rw [hInv.callStack_nil, hEvalPlaceWriteUb]
+    dsimp only
+    rw [hZstFalse]
     dsimp only
     cases hCL : s.memory.callerLocals with
     | nil => rw [hCL] at hCaller; nomatch hCaller
@@ -9019,11 +9034,20 @@ theorem LiftDerefWrite.evalStmt_eq_subplace
               s.memory.borrows s.memory.borrows _ _ _
               hExcl.ancestors_active_or_disabled
       refine ⟨rp, oldVal, newVal, hLookVal, rfl, hLen₁, ?_⟩
+      have hZstFalse :
+          zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
+            { local_ := ptrLoc, projection := [.deref] } newVal localDecls layouts = false := by
+        unfold zeroSizedNonBorrowDerefWriteOk
+        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+          _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr
+        simp [stripTransparentProjections, hGetPtr, ProvenancePtr.tag, hLookB]
       unfold evalStmt
       dsimp only
       rw [hEnv, hEvalRv]
       dsimp only
       rw [hInv.callStack_nil, hEvalPlaceWriteUb]
+      dsimp only
+      rw [hZstFalse]
       dsimp only
       cases hCL : s.memory.callerLocals with
       | nil => rw [hCL] at hCaller; nomatch hCaller
@@ -9194,11 +9218,20 @@ theorem LiftDerefWrite.evalStmt_eq_subplace
               s.memory.borrows s.memory.borrows
               hExcl.ancestors_disjoint_or_disabled
       refine ⟨rp, oldVal, newVal, hLookVal, rfl, hLen₁, ?_⟩
+      have hZstFalse :
+          zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
+            { local_ := ptrLoc, projection := [.deref] } newVal localDecls layouts = false := by
+        unfold zeroSizedNonBorrowDerefWriteOk
+        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+          _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr
+        simp [stripTransparentProjections, hGetPtr, ProvenancePtr.tag, hLookB]
       unfold evalStmt
       dsimp only
       rw [hEnv, hEvalRv]
       dsimp only
       rw [hInv.callStack_nil, hEvalPlaceWriteUb]
+      dsimp only
+      rw [hZstFalse]
       dsimp only
       cases hCL : s.memory.callerLocals with
       | nil => rw [hCL] at hCaller; nomatch hCaller
@@ -9350,9 +9383,13 @@ theorem LiftDerefWrite.evalStmt_eq_subplace
               s.memory.borrows s.memory.borrows _ _ _
               hExcl.ancestors_active_or_disabled
       refine ⟨rp, oldAgg, newAgg, hLookVal, rfl, hLen₁, ?_⟩
+      have hZstFalse :
+          zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
+            { local_ := ptrLoc, projection := [.deref, .field subIdx subTy] } fieldVal
+            localDecls layouts = false := rfl
       unfold evalStmt
       dsimp only; rw [hEnv, hEvalRv]; dsimp only; rw [hInv.callStack_nil, hEvalPlaceWriteUb]
-      dsimp only
+      dsimp only; rw [hZstFalse]; dsimp only
       cases hCL : s.memory.callerLocals with
       | nil => rw [hCL] at hCaller; nomatch hCaller
       | cons _ _ =>
@@ -9522,9 +9559,13 @@ theorem LiftDerefWrite.evalStmt_eq_subplace
               s.memory.borrows s.memory.borrows [.field subIdx subTy]
               hExcl.ancestors_disjoint_or_disabled
       refine ⟨rp, oldAgg, newAgg, hLookVal, rfl, hLen₁, ?_⟩
+      have hZstFalse :
+          zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
+            { local_ := ptrLoc, projection := [.deref, .field subIdx subTy] } fieldVal
+            localDecls layouts = false := rfl
       unfold evalStmt
       dsimp only; rw [hEnv, hEvalRv]; dsimp only; rw [hInv.callStack_nil, hEvalPlaceWriteUb]
-      dsimp only
+      dsimp only; rw [hZstFalse]; dsimp only
       cases hCL : s.memory.callerLocals with
       | nil => rw [hCL] at hCaller; nomatch hCaller
       | cons _ _ =>
@@ -12498,8 +12539,19 @@ private theorem add_assign_retag_exec_subplace
           | .ok locals₂ => _
           | .ub => _
           | .unsupported => _) = _
-        dsimp only [add_assign_retag, add_assign]
+        have hZstFalse :
+            zeroSizedNonBorrowDerefWriteOk env₁ (child₀ :: m₀.borrows) m₀.globals
+              { local_ := 1, projection := [.deref] } newVal
+              add_assign_retag.localDecls add_assign_retag.layouts = false := by
+          unfold zeroSizedNonBorrowDerefWriteOk
+          simp [stripTransparentProjections, env₁, childPtr,
+            _root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+            _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr,
+            get?, lookupBorrow, child₀, ProvenancePtr.tag, Nat.beq_refl]
+        dsimp only [add_assign_retag, add_assign] at hZstFalse ⊢
         rw [hWriteLocalUb]
+        dsimp only
+        rw [hZstFalse]
         dsimp only
         cases hCL : m₀.callerLocals with
         | nil => rw [hCL] at hCaller; nomatch hCaller
@@ -12871,8 +12923,19 @@ private theorem add_assign_retag_exec_subplace
           | .ok locals₂ => _
           | .ub => _
           | .unsupported => _) = _
-        dsimp only [add_assign_retag, add_assign]
+        have hZstFalse :
+            zeroSizedNonBorrowDerefWriteOk env₁ (child₀ :: m₀.borrows) m₀.globals
+              { local_ := 1, projection := [.deref] } newVal
+              add_assign_retag.localDecls add_assign_retag.layouts = false := by
+          unfold zeroSizedNonBorrowDerefWriteOk
+          simp [stripTransparentProjections, env₁, childPtr,
+            _root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+            _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr,
+            get?, lookupBorrow, child₀, ProvenancePtr.tag, Nat.beq_refl]
+        dsimp only [add_assign_retag, add_assign] at hZstFalse ⊢
         rw [hWriteLocalUb]
+        dsimp only
+        rw [hZstFalse]
         dsimp only
         cases hCL : m₀.callerLocals with
         | nil => rw [hCL] at hCaller; nomatch hCaller
@@ -23534,10 +23597,27 @@ theorem TypedAt.unsize_array_to_slice {α : Type} {n N : Nat} {c : ByteLensCodec
     (hSpec : unsizeArrayToSliceSpec? srcTy.kind (slicePtrKind isRef m dstElem) = some N)
     (hAlloc : lookupGlobalAlloc mem.globals p.allocId = some alloc)
     (hMut : m = .mut → alloc.mutability = .mut)
-    (hSz : tyByteSize localDecls layouts
-      { kind := dstElem, layoutIdx := unresolvedLayoutIdx layouts } = some n)
+    (hSz : match unsizeSliceElemTy? localDecls layouts (.some srcTy)
+        { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx } with
+      | some elemTy => tyByteSize localDecls layouts elemTy = some n
+      | none => False)
     (hAlign : (byteOffsetToElemIdx? p.offsetBytes n).isSome = true)
-    (hArr : TypedAt (c.array N) p.offsetBytes xs (globalAllocByteMem alloc)) :
+    (hArr : TypedAt (c.array N) p.offsetBytes xs (globalAllocByteMem alloc))
+    (hInhab : isRef = true → 1 ≤ N →
+      match unsizeSliceElemTy? localDecls layouts (.some srcTy)
+          { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx } with
+      | some elemTy => tyResolvedIsUninhabited localDecls layouts elemTy = false
+      | none => True := by intros; rfl)
+    (hDerefAlign : isRef = true →
+      checkDerefAlign localDecls layouts
+        (unsizeSliceElemTy? localDecls layouts (.some srcTy)
+          { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx })
+        p.offsetBytes = true := by intro _; rfl)
+    (hGlobAlign : isRef = true →
+      checkGlobalAllocAlign localDecls layouts
+        (unsizeSliceElemTy? localDecls layouts (.some srcTy)
+          { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx })
+        alloc p.offsetBytes = true := by intro _; rfl) :
     evalRvalue locals (.cast (.pointerCoercion "Unsize") op
         { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx }) mem localDecls layouts =
       .ok (WidePtrVal.toValue (layoutPointerBytes layouts) (WidePtrVal.mk p N)) locals' mem ∧
@@ -23550,7 +23630,6 @@ theorem TypedAt.unsize_array_to_slice {α : Type} {n N : Nat} {c : ByteLensCodec
     exact this
   have hb : Nat.ble (Nat.add p.offsetBytes (Nat.mul N n)) (length alloc.bytes) = true :=
     Nat.ble_eq_true_of_le hFit
-  obtain ⟨k, hk⟩ := Option.isSome_iff_exists.mp hAlign
   have hNoBorrow' : lookupBorrow mem.borrows p.allocId = none := hNoBorrow
   show evalReifyFnPointer locals op _ mem localDecls layouts "Unsize" = _
   unfold evalReifyFnPointer
@@ -23559,12 +23638,34 @@ theorem TypedAt.unsize_array_to_slice {α : Type} {n N : Nat} {c : ByteLensCodec
   rw [show stringEq "Unsize" "Unsize" = true from rfl]
   dsimp only
   unfold evalUnsizeCoercion
-  cases isRef <;> cases m <;>
-    simp only [slicePtrKind, hOp, Nat.beq_refl, hNoBorrow', hTy, hSpec, hAlloc, hSz, hk, hb,
-      Bool.and_true, Bool.and_self, ProvenancePtr.tag, WidePtrVal.toValue] at hSpec ⊢ <;>
-    first
-    | rfl
-    | rw [hMut rfl]
+  cases hElem : unsizeSliceElemTy? localDecls layouts (.some srcTy)
+      { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx } with
+  | none => rw [hElem] at hSz; exact False.elim hSz
+  | some elemTy =>
+    rw [hElem] at hSz hInhab hDerefAlign hGlobAlign
+    cases isRef with
+    | false =>
+      cases m <;>
+        simp only [slicePtrKind, hOp, Nat.beq_refl, hNoBorrow', hTy, hSpec, hAlloc, hElem, hSz, hb,
+          Bool.and_true, Bool.and_self, ProvenancePtr.tag, WidePtrVal.toValue] at hSpec hElem ⊢ <;>
+        rfl
+    | true =>
+      have hDA := hDerefAlign rfl
+      have hGA := hGlobAlign rfl
+      cases m
+      · simp only [slicePtrKind, hOp, Nat.beq_refl, hNoBorrow', hTy, hSpec, hAlloc, hElem, hSz,
+          hDA, hGA, hb, Bool.and_true, Bool.and_self, ProvenancePtr.tag, WidePtrVal.toValue]
+          at hSpec hElem ⊢
+        cases hN : Nat.ble 1 N with
+        | false => rfl
+        | true => simp [hInhab rfl (Nat.ble_eq.mp hN)]
+      · have hm := hMut rfl
+        simp only [slicePtrKind, hOp, Nat.beq_refl, hNoBorrow', hTy, hSpec, hAlloc, hElem, hSz,
+          hDA, hGA, hm, hb, Bool.and_true, Bool.and_self, ProvenancePtr.tag, WidePtrVal.toValue]
+          at hSpec hElem ⊢
+        cases hN : Nat.ble 1 N with
+        | false => rfl
+        | true => simp [hInhab rfl (Nat.ble_eq.mp hN)]
 
 /-! ### Borrow-checked slice lenses (`&[T]` / `&mut [T]`) -/
 
@@ -24037,11 +24138,21 @@ theorem SliceTypedAt.evalSliceFatPtrDerefBorrow_subslice {α : Type} {n : Nat}
     (hNoBorrow : lookupBorrow mem.borrows wide.1.tag = none)
     (hAlloc : lookupGlobalAlloc mem.globals wide.1.allocId = some alloc)
     (hMut : isMut = true → alloc.mutability = .mut)
-    (hSz : tyByteSize .nil layouts
-      { kind := elemKind,
-        layoutIdx := match LayoutTable.lookup layouts pIdx with
-          | some { fieldLayouts := flIdx :: _, .. } => flIdx
-          | _ => unresolvedLayoutIdx layouts } = some n) :
+    (hSz : match sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx } with
+      | some elemTy => tyByteSize localDecls layouts elemTy = some n
+      | none => False)
+    (hInhab : checkPerm = true →
+      match sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx } with
+      | some elemTy => tyResolvedIsUninhabited localDecls layouts elemTy = false
+      | none => True := by intro _; rfl)
+    (hDerefAlign : checkPerm = true →
+      checkDerefAlign localDecls layouts
+        (sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx })
+        wide.1.offsetBytes = true := by intro _; rfl)
+    (hGlobAlign : checkPerm = true →
+      checkGlobalAllocAlign localDecls layouts
+        (sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx })
+        alloc wide.1.offsetBytes = true := by intro _; rfl) :
     evalSliceFatPtrDerefBorrow locals mem wide.1 (layoutPointerBytes layouts)
         ⟨wide.2, layoutPointerBytes layouts⟩ [.subslice fromIdx toIdx false] perm isMut
         (some { kind := .slice elemKind, layoutIdx := pIdx }) layouts checkPerm localDecls
@@ -24066,21 +24177,38 @@ theorem SliceTypedAt.evalSliceFatPtrDerefBorrow_subslice {α : Type} {n : Nat}
     Nat.ble_eq_true_of_le hFit
   have hBleFromTo : Nat.ble fromIdx toIdx = true := Nat.ble_eq_true_of_le hFromTo
   have hBleTo : Nat.ble toIdx wide.2 = true := Nat.ble_eq_true_of_le hTo
-  unfold evalSliceFatPtrDerefBorrow
-  dsimp only [stripTransparentProjections, resolveBorrowProjectionElems,
-    normalizeSubsliceProjections, normalizeSubsliceProjectionsAux]
-  rw [Nat.beq_refl, Bool.and_self, hBleFromTo, hNoBorrow, hAlloc]
-  dsimp (config := { zeta := true }) only
-  cases isMut with
-  | false =>
-    rcases hLk : LayoutTable.lookup layouts pIdx with _ | ⟨_, _, _, _, _, _, _ | ⟨flIdx, _⟩⟩ <;>
-      (rw [hLk] at hSz; dsimp only at hSz ⊢;
-       rw [hSz]; dsimp only; rw [hBleFit, Bool.true_and, hBleTo, hBleFromTo]; rfl)
-  | true =>
-    have hm := hMut rfl
-    rcases hLk : LayoutTable.lookup layouts pIdx with _ | ⟨_, _, _, _, _, _, _ | ⟨flIdx, _⟩⟩ <;>
-      (rw [hLk] at hSz; dsimp only at hSz ⊢;
-       rw [hSz, hm]; dsimp only; rw [hBleFit, Bool.true_and, hBleTo, hBleFromTo]; rfl)
+  cases hElem : sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx } with
+  | none => rw [hElem] at hSz; exact False.elim hSz
+  | some elemTy =>
+    rw [hElem] at hSz hInhab hDerefAlign hGlobAlign
+    unfold evalSliceFatPtrDerefBorrow
+    dsimp only [stripTransparentProjections, resolveBorrowProjectionElems,
+      normalizeSubsliceProjections, normalizeSubsliceProjectionsAux]
+    rw [Nat.beq_refl, Bool.and_self, hBleFromTo, hNoBorrow, hElem, hSz, hAlloc]
+    cases checkPerm with
+    | false =>
+      simp only [Bool.not_true, Bool.not_false, Bool.and_false, Bool.false_and,
+        Bool.and_true, Bool.true_and]
+      rw [hBleFit, hBleTo, hBleFromTo]
+      rfl
+    | true =>
+      have hInh := hInhab rfl
+      have hDA := hDerefAlign rfl
+      have hGA := hGlobAlign rfl
+      cases isMut with
+      | false =>
+        simp only [Bool.not_true, Bool.not_false, Bool.and_false, Bool.false_and,
+          Bool.and_true, Bool.true_and]
+        rw [hDA, hGA, hBleFit, hBleTo, hBleFromTo]
+        cases Nat.ble 1 (Nat.sub toIdx fromIdx) <;>
+          simp [hInh, WidePtrVal.toValue, WidePtrVal.elemPtr, WidePtrVal.elemOffset]
+      | true =>
+        have hm := hMut rfl
+        simp only [Bool.not_true, Bool.not_false, Bool.and_false, Bool.false_and,
+          Bool.and_true, Bool.true_and]
+        rw [hDA, hGA, hBleFit, hBleTo, hBleFromTo, hm]
+        cases Nat.ble 1 (Nat.sub toIdx fromIdx) <;>
+          simp [hInh, WidePtrVal.toValue, WidePtrVal.elemPtr, WidePtrVal.elemOffset]
 
 /--
 **`SliceTypedAt.evalSliceFatPtrDerefBorrow_elem`**: borrowing element `idx < wide.2`
@@ -24099,11 +24227,21 @@ theorem SliceTypedAt.evalSliceFatPtrDerefBorrow_elem {α : Type} {n : Nat}
     (hNoBorrow : lookupBorrow mem.borrows wide.1.tag = none)
     (hAlloc : lookupGlobalAlloc mem.globals wide.1.allocId = some alloc)
     (hMut : isMut = true → alloc.mutability = .mut)
-    (hSz : tyByteSize .nil layouts
-      { kind := elemKind,
-        layoutIdx := match LayoutTable.lookup layouts pIdx with
-          | some { fieldLayouts := flIdx :: _, .. } => flIdx
-          | _ => unresolvedLayoutIdx layouts } = some n) :
+    (hSz : match sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx } with
+      | some elemTy => tyByteSize localDecls layouts elemTy = some n
+      | none => False)
+    (hInhab : checkPerm = true →
+      match sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx } with
+      | some elemTy => tyResolvedIsUninhabited localDecls layouts elemTy = false
+      | none => True := by intro _; rfl)
+    (hDerefAlign : checkPerm = true →
+      checkDerefAlign localDecls layouts
+        (sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx })
+        wide.1.offsetBytes = true := by intro _; rfl)
+    (hGlobAlign : checkPerm = true →
+      checkGlobalAllocAlign localDecls layouts
+        (sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx })
+        alloc wide.1.offsetBytes = true := by intro _; rfl) :
     evalSliceFatPtrDerefBorrow locals mem wide.1 (layoutPointerBytes layouts)
         ⟨wide.2, layoutPointerBytes layouts⟩ [.constantIndex idx minLen false] perm isMut
         (some { kind := .slice elemKind, layoutIdx := pIdx }) layouts checkPerm localDecls
@@ -24120,21 +24258,36 @@ theorem SliceTypedAt.evalSliceFatPtrDerefBorrow_elem {α : Type} {n : Nat}
     Nat.ble_eq_true_of_le hFit
   have hBleMin : Nat.ble minLen wide.2 = true := Nat.ble_eq_true_of_le hMin
   have hBleIdx : Nat.ble (Nat.succ idx) wide.2 = true := Nat.ble_eq_true_of_le hIdx
-  unfold evalSliceFatPtrDerefBorrow
-  dsimp only [stripTransparentProjections, resolveBorrowProjectionElems,
-    normalizeSubsliceProjections, normalizeSubsliceProjectionsAux]
-  rw [Nat.beq_refl, Bool.and_self, hNoBorrow, hAlloc]
-  dsimp (config := { zeta := true }) only
-  cases isMut with
-  | false =>
-    rcases hLk : LayoutTable.lookup layouts pIdx with _ | ⟨_, _, _, _, _, _, _ | ⟨flIdx, _⟩⟩ <;>
-      (rw [hLk] at hSz; dsimp only at hSz ⊢;
-       rw [hSz]; dsimp only; rw [hBleFit, Bool.true_and, hBleMin, Bool.and_true, hBleIdx]; rfl)
-  | true =>
-    have hm := hMut rfl
-    rcases hLk : LayoutTable.lookup layouts pIdx with _ | ⟨_, _, _, _, _, _, _ | ⟨flIdx, _⟩⟩ <;>
-      (rw [hLk] at hSz; dsimp only at hSz ⊢;
-       rw [hSz, hm]; dsimp only; rw [hBleFit, Bool.true_and, hBleMin, Bool.and_true, hBleIdx]; rfl)
+  cases hElem : sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx } with
+  | none => rw [hElem] at hSz; exact False.elim hSz
+  | some elemTy =>
+    rw [hElem] at hSz hInhab hDerefAlign hGlobAlign
+    unfold evalSliceFatPtrDerefBorrow
+    dsimp only [stripTransparentProjections, resolveBorrowProjectionElems,
+      normalizeSubsliceProjections, normalizeSubsliceProjectionsAux]
+    rw [Nat.beq_refl, Bool.and_self, hNoBorrow, hElem, hSz, hAlloc]
+    cases checkPerm with
+    | false =>
+      simp only [Bool.not_true, Bool.not_false, Bool.and_false, Bool.false_and,
+        Bool.and_true, Bool.true_and]
+      rw [hBleFit, hBleMin, hBleIdx]
+      rfl
+    | true =>
+      have hInh := hInhab rfl
+      have hDA := hDerefAlign rfl
+      have hGA := hGlobAlign rfl
+      cases isMut with
+      | false =>
+        simp only [Bool.not_true, Bool.not_false, Bool.and_false, Bool.false_and,
+          Bool.and_true, Bool.true_and]
+        rw [hDA, hGA, hBleFit, hBleMin, hBleIdx, hInh]
+        rfl
+      | true =>
+        have hm := hMut rfl
+        simp only [Bool.not_true, Bool.not_false, Bool.and_false, Bool.false_and,
+          Bool.and_true, Bool.true_and]
+        rw [hDA, hGA, hBleFit, hBleMin, hBleIdx, hInh, hm]
+        rfl
 
 /-! ### Tree Borrows Table Transitions & Sibling Borrow Frame Preservation -/
 
@@ -27625,10 +27778,27 @@ theorem TypedAt.unsize_array_to_unsizedSliceDstAt {α : Type} {n N : Nat} {c : B
     (hSpec : unsizeArrayToSliceSpec? srcTy.kind (slicePtrKind isRef m dstElem) = some N)
     (hAlloc : lookupGlobalAlloc mem.globals p.allocId = some alloc)
     (hMut : m = .mut → alloc.mutability = .mut)
-    (hSz : tyByteSize localDecls layouts
-      { kind := dstElem, layoutIdx := unresolvedLayoutIdx layouts } = some n)
+    (hSz : match unsizeSliceElemTy? localDecls layouts (.some srcTy)
+        { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx } with
+      | some elemTy => tyByteSize localDecls layouts elemTy = some n
+      | none => False)
     (hAlign : (byteOffsetToElemIdx? p.offsetBytes n).isSome = true)
-    (hArr : TypedAt (c.array N) p.offsetBytes xs (globalAllocByteMem alloc)) :
+    (hArr : TypedAt (c.array N) p.offsetBytes xs (globalAllocByteMem alloc))
+    (hInhab : isRef = true → 1 ≤ N →
+      match unsizeSliceElemTy? localDecls layouts (.some srcTy)
+          { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx } with
+      | some elemTy => tyResolvedIsUninhabited localDecls layouts elemTy = false
+      | none => True := by intros; rfl)
+    (hDerefAlign : isRef = true →
+      checkDerefAlign localDecls layouts
+        (unsizeSliceElemTy? localDecls layouts (.some srcTy)
+          { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx })
+        p.offsetBytes = true := by intro _; rfl)
+    (hGlobAlign : isRef = true →
+      checkGlobalAllocAlign localDecls layouts
+        (unsizeSliceElemTy? localDecls layouts (.some srcTy)
+          { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx })
+        alloc p.offsetBytes = true := by intro _; rfl) :
     evalRvalue locals (.cast (.pointerCoercion "Unsize") op
         { kind := slicePtrKind isRef m dstElem, layoutIdx := dstLIdx }) mem localDecls layouts =
       .ok (WidePtrVal.toValue (layoutPointerBytes layouts) (WidePtrVal.mk p N)) locals' mem ∧
@@ -27637,6 +27807,7 @@ theorem TypedAt.unsize_array_to_unsizedSliceDstAt {α : Type} {n N : Nat} {c : B
       xs.val (globalAllocByteMem alloc) := by
   obtain ⟨hEv, hSl⟩ := TypedAt.unsize_array_to_slice locals locals' op mem localDecls layouts
     isRef m dstElem dstLIdx srcTy p hOp hNoBorrow hTy hSpec hAlloc hMut hSz hAlign hArr
+    hInhab hDerefAlign hGlobAlign
   exact ⟨hEv, UnsizedSliceDstAt.of_sliceTypedAt (layoutPointerBytes layouts) dstElem mem hSl
     ⟨alloc, hAlloc, rfl⟩⟩
 

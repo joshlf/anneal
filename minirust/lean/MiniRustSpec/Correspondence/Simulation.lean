@@ -3365,26 +3365,54 @@ private theorem ValueShapeEq.aggregateFieldByteOffset?_some_eq (layouts : Layout
   unfold MirSemantics.aggregateFieldByteOffset?
   dsimp only
   rw [ValueShapeEq.lookupAggregateLayout?_eq layouts encTy aggVar h]
-  split
-  · rfl
-  · rcases encTy with ⟨ek, el⟩
-    cases ek with
-    | adt _ _ | closure _ _ =>
-      cases aggVar with
-      | succ _ => rfl
-      | zero =>
-        change (match (none : Option MirAst.VariantIdx), some (Value.aggregate 0 fs1) with
-            | none, some (Value.aggregate 0 (_ :: [])) =>
-              match Nat.beq fieldIdx 0 with | true => some 0 | false => none
-            | _, _ => none) =
-          (match (none : Option MirAst.VariantIdx), some (Value.aggregate 0 fs2) with
-            | none, some (Value.aggregate 0 (_ :: [])) =>
-              match Nat.beq fieldIdx 0 with | true => some 0 | false => none
-            | _, _ => none)
-        cases h with
-        | nil => rfl
-        | cons _ hr => cases hr <;> rfl
-    | _ => rfl
+  rcases encTy with ⟨ek, el⟩
+  cases ek <;> cases aggVar <;>
+    (cases h with
+     | nil => rfl
+     | cons _ hr =>
+       cases hr <;>
+         first
+         | (simp only [Nat.zero_eq]; done)
+         | (simp only [Nat.zero_eq]
+            cases MirSemantics.isUnresolvedLayoutIdx layouts el with
+            | false => rfl
+            | true =>
+              cases Layout.LayoutTable.lookup layouts el with
+              | none => rfl
+              | some l =>
+                dsimp only
+                cases MirSemantics.layoutHasParamPlaceholder layouts l with
+                | true => rfl
+                | false =>
+                  rcases l with ⟨_, _, _, lfields, lvars, _, _, _⟩
+                  cases lvars with
+                  | single sIdx => cases sIdx <;> cases lfields <;> rfl
+                  | _ => rfl))
+
+private theorem ValueShapeEq.aggregateFieldByteOffset?_scalar_eq (layouts : Layout.LayoutTable)
+    (encTy : MirAst.Ty) (fieldIdx : Nat) (sc1 sc2 : MirAst.ScalarInt) :
+    MirSemantics.aggregateFieldByteOffset? layouts (some encTy) none (some (.scalar sc1)) fieldIdx =
+      MirSemantics.aggregateFieldByteOffset? layouts (some encTy) none (some (.scalar sc2)) fieldIdx := by
+  unfold MirSemantics.aggregateFieldByteOffset?
+  dsimp only
+  rcases encTy with ⟨ek, el⟩
+  cases ek <;> try rfl
+  all_goals (
+    dsimp only
+    cases MirSemantics.isUnresolvedLayoutIdx layouts el with
+    | false => rfl
+    | true =>
+      cases Layout.LayoutTable.lookup layouts el with
+      | none => rfl
+      | some l =>
+        dsimp only
+        cases MirSemantics.layoutHasParamPlaceholder layouts l with
+        | true => rfl
+        | false =>
+          rcases l with ⟨_, _, _, lfields, lvars, _, _, _⟩
+          cases lvars with
+          | single sIdx => cases sIdx <;> cases lfields <;> rfl
+          | _ => rfl)
 
 private theorem ValueShapeEq.projectionChainByteOffset?_allFields_eq
     (layouts : Layout.LayoutTable) (decls : List LocalDecl)
@@ -3402,8 +3430,9 @@ private theorem ValueShapeEq.projectionChainByteOffset?_allFields_eq
       simp only [allFields] at hall
       cases hv with
       | scalar sc1 sc2 _ =>
-        unfold MirSemantics.projectionChainByteOffset? MirSemantics.aggregateFieldByteOffset?
-        rfl
+        unfold MirSemantics.projectionChainByteOffset?
+        dsimp only
+        rw [ValueShapeEq.aggregateFieldByteOffset?_scalar_eq layouts _ fieldIdx sc1 sc2]
       | unit => rfl
       | aggregate aggVar fs1 fs2 hfs =>
         unfold MirSemantics.projectionChainByteOffset?
@@ -3457,10 +3486,27 @@ private theorem ValueShapeEq.projectionChainByteOffset?_constIdx_eq
         generalize (Layout.LayoutTable.lookup layouts
           (MirSemantics.resolveTyWithLocalDecls decls layouts curTy).layoutIdx) = lkOpt
         cases lkOpt with
-        | none => simp
+        | none => simp [MirSemantics.projectionChainByteOffset?]
         | some l =>
-          rcases l with ⟨lsz, lal, lbr, lfields, lvars, lunin, lfls⟩
-          cases lfields <;> cases lfls <;> simp
+          cases hph : MirSemantics.layoutHasParamPlaceholder layouts l with
+          | true => simp [hph, MirSemantics.projectionChainByteOffset?]
+          | false =>
+            simp only [hph]
+            rcases l with ⟨lsz, lal, lbr, lfields, lvars, lunin, lfls⟩
+            cases lfields with
+            | array stride count =>
+              cases hcEq : Nat.beq count c with
+              | false => simp [hcEq, MirSemantics.projectionChainByteOffset?]
+              | true =>
+                cases lfls with
+                | nil => simp [hcEq, MirSemantics.projectionChainByteOffset?]
+                | cons flIdx _ =>
+                  cases hfl : Layout.LayoutTable.lookup layouts flIdx with
+                  | none => simp [hcEq, hfl, MirSemantics.projectionChainByteOffset?]
+                  | some fl =>
+                    cases hph2 : MirSemantics.layoutHasParamPlaceholder layouts fl <;>
+                      simp [hcEq, hfl, hph2, MirSemantics.projectionChainByteOffset?]
+            | _ => simp [MirSemantics.projectionChainByteOffset?]
   | _ => rw [htk] at ha; cases ha
 
 private theorem ValueShapeEq.checkTargetPlaceAlignWalk_allFields_eq
@@ -3640,25 +3686,29 @@ private theorem resolveTyWithLocalDecls_idem (decls : List LocalDecl)
   rcases ty with ⟨k, l⟩
   unfold MirSemantics.resolveTyWithLocalDecls
   dsimp only
-  cases hu : MirSemantics.isUnresolvedLayoutIdx layouts l
-  · simp [hu]
-  · dsimp only
-    cases hf : MirSemantics.findDeclOrContainerElemTyWithKind? decls layouts k with
-    | some declTy =>
-      dsimp only
-      cases MirSemantics.isUnresolvedLayoutIdx layouts declTy.layoutIdx <;> simp [hf]
-    | none =>
-      dsimp only
-      cases hb : Nat.beq l 0 <;> cases decls <;> try simp [hu, hf, hb]
-      cases hp : MirSemantics.isPrimitiveScalarKind k
-      · dsimp only
-        cases hu2 : MirSemantics.isUnresolvedLayoutIdx layouts (MirSemantics.unresolvedLayoutIdx layouts)
-        · rfl
-        · dsimp only; rw [hf]; dsimp only
-          cases hb2 : Nat.beq (MirSemantics.unresolvedLayoutIdx layouts) 0
+  cases hEnt : layouts.entries with
+  | nil => rfl
+  | cons _ _ =>
+    dsimp only
+    cases hu : MirSemantics.isUnresolvedLayoutIdx layouts l
+    · simp [hu]
+    · dsimp only
+      cases hf : MirSemantics.findDeclOrContainerElemTyWithKind? decls layouts k with
+      | some declTy =>
+        dsimp only
+        cases MirSemantics.isUnresolvedLayoutIdx layouts declTy.layoutIdx <;> simp [hf]
+      | none =>
+        dsimp only
+        cases hb : Nat.beq l 0 <;> cases decls <;> try simp [hu, hf, hb]
+        cases hp : MirSemantics.isPrimitiveScalarKind k
+        · dsimp only
+          cases hu2 : MirSemantics.isUnresolvedLayoutIdx layouts (MirSemantics.unresolvedLayoutIdx layouts)
           · rfl
-          · dsimp only; rw [hp]
-      · simp [hu, hf, hb, hp]
+          · simp [hf]
+            cases hb2 : Nat.beq (MirSemantics.unresolvedLayoutIdx layouts) 0
+            · rfl
+            · dsimp only; rw [hp]
+        · simp [hu, hf, hb, hp]
 
 private theorem tyByteSize_resolveTyWithLocalDecls (decls : List LocalDecl)
     (layouts : Layout.LayoutTable) (ty : MirAst.Ty) :
@@ -4376,16 +4426,41 @@ private theorem findDeclOrContainerElemTyWithKind?_intKind
             cases fls with
             | nil => exact ih hds
             | cons flIdx _ =>
-              simp only [Option.some.injEq] at hds
-              subst hds
-              exact hek
+              dsimp only at hds
+              cases hfl : Layout.LayoutTable.lookup layouts flIdx with
+              | none => rw [hfl] at hds; exact ih hds
+              | some fl =>
+                rw [hfl] at hds
+                dsimp only at hds
+                cases hph : MirSemantics.layoutHasParamPlaceholder layouts fl with
+                | true => rw [hph] at hds; exact ih hds
+                | false =>
+                  rw [hph] at hds
+                  simp only [Option.some.injEq] at hds
+                  subst hds
+                  exact hek
       | _ =>
         rw [hdk_kind] at hds
         exact ih hds
   unfold MirSemantics.findDeclOrContainerElemTyWithKind? at h
-  cases hf : MirSemantics.findDeclTyWithKind? decls ek with
-  | some dt => rw [hf] at h; simp only [Option.some.injEq] at h; subst h; exact hd decls hf
-  | none => rw [hf] at h; exact hc decls h
+  cases hAmb : MirSemantics.kindHasAmbiguousLayout decls layouts ek with
+  | true => rw [hAmb] at h; simp at h
+  | false =>
+    rw [hAmb] at h
+    dsimp only at h
+    cases hf : MirSemantics.findDeclTyWithKind? decls ek with
+    | some dt =>
+      rw [hf] at h
+      dsimp only at h
+      cases hl : Layout.LayoutTable.lookup layouts dt.layoutIdx with
+      | none => rw [hl] at h; simp only [Option.some.injEq] at h; subst h; exact hd decls hf
+      | some l =>
+        rw [hl] at h
+        dsimp only at h
+        cases hph : MirSemantics.layoutHasParamPlaceholder layouts l with
+        | true => rw [hph] at h; simp at h
+        | false => rw [hph] at h; simp only [Option.some.injEq] at h; subst h; exact hd decls hf
+    | none => rw [hf] at h; exact hc decls h
 
 private theorem resolveProjectedTyResolved_allFields_kind
     (decls : List LocalDecl) (layouts : Layout.LayoutTable) :
@@ -15991,10 +16066,10 @@ private theorem tyByteSize_of_intTypeOf (decls : List LocalDecl) (layouts : Layo
   cases htk : ty.kind with
   | uint w =>
     cases w <;> simp [intTypeOf, intTyBytes, htk] at hit <;> subst hit <;>
-      simp [hk, htk, MirSemantics.rigidTyByteSize, MirSemantics.intCastTargetBytes]
+      simp [hk, htk, MirSemantics.intCastTargetBytes]
   | int w =>
     cases w <;> simp [intTypeOf, intTyBytes, htk] at hit <;> subst hit <;>
-      simp [hk, htk, MirSemantics.rigidTyByteSize, MirSemantics.intCastTargetBytes]
+      simp [hk, htk, MirSemantics.intCastTargetBytes]
   | _ => simp [intTypeOf, intTyBytes, htk] at hit
 
 /-- Exact intra-page span bound (`bOff + bound < 65536`) for any borrow entry `b`

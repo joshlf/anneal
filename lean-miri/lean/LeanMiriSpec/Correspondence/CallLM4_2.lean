@@ -1976,8 +1976,8 @@ theorem evalTerminator_stage1_saturating_call
     simp only [hcallee]
     rcases hsat with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
     · dsimp only [isDirectExactDivTarget, AnnealIntrinsic.defPath, stringEq, listByteEq,
-        evalDirectRustIntrinsic?, classifyRustIntrinsic?, evalNonSelectIntrinsicCall,
-        resolveIntrinsicIsSigned]
+        evalDirectRustIntrinsic?, classifyRustIntrinsic?, evalInlineIntrinsicCall,
+        evalNonSelectIntrinsicCall, resolveIntrinsicIsSigned]
       rw [hint.intrinsicIntSignedness?_eq]
       rfl
   | ub => rfl

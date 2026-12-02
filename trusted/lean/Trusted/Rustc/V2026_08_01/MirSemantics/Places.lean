@@ -4440,6 +4440,11 @@ structural recursion on `fuel`:
 - Falls back to structural tuple layout only for `isLayoutFreeTupleKinds`
   (`()`, `(T,)`, or homogeneous primitive `(T, T, ...)`), refusing unlaid-out
   heterogeneous tuples whose `repr(Rust)` layout depends on compiler reordering.
+- For ADTs without a captured layout entry, falls back only for well-known
+  stdlib types with language-guaranteed layouts (`core::marker::PhantomData`
+  always `(0, 1)`, and `#[repr(transparent)]` single-argument wrappers
+  `UnsafeCell`, `SyncUnsafeCell`, `Cell`, `ManuallyDrop`, `MaybeUninit`
+  delegating to their inner type), consistent with `rigidTyIsZeroSized`.
 -/
 @[reducible]
 def tyByteSizeAndAlignAux
@@ -4563,6 +4568,49 @@ def tyByteSizeAndAlignAux
               1
               (k :: ks)
     | .adt _ _ | .closure _ _ =>
+      let stdlibAdtOpt : Option (Nat × Nat) :=
+        match rTy.kind with
+        | .adt defPath args =>
+          match
+            Bool.or
+              (stringEq defPath "core::marker::PhantomData")
+              (stringEq defPath "std::marker::PhantomData")
+          with
+          | true => .some (0, 1)
+          | false =>
+            match
+              Bool.or
+                (Bool.or
+                  (stringEq defPath "core::cell::UnsafeCell")
+                  (stringEq defPath "std::cell::UnsafeCell"))
+                (Bool.or
+                  (Bool.or
+                    (stringEq defPath "core::cell::SyncUnsafeCell")
+                    (stringEq defPath "std::cell::SyncUnsafeCell"))
+                  (Bool.or
+                    (Bool.or
+                      (stringEq defPath "core::cell::Cell")
+                      (stringEq defPath "std::cell::Cell"))
+                    (Bool.or
+                      (Bool.or
+                        (stringEq defPath "core::mem::ManuallyDrop")
+                        (stringEq defPath "std::mem::ManuallyDrop"))
+                      (Bool.or
+                        (stringEq defPath "core::mem::MaybeUninit")
+                        (stringEq defPath "std::mem::MaybeUninit"))))),
+              args
+            with
+            | true, innerKind :: .nil =>
+              tyByteSizeAndAlignAux
+                localDecls
+                layouts
+                fuel
+                (resolveTyWithLocalDecls
+                  localDecls
+                  layouts
+                  { kind := innerKind, layoutIdx := unresolvedLayoutIdx layouts })
+            | _, _ => .none
+        | _ => .none
       let fallbackAdtOpt : Option (Nat × Nat) :=
         match findArrayElemStrideAndAlign? layouts localDecls rTy.kind with
         | .some sa => .some sa
@@ -4580,8 +4628,8 @@ def tyByteSizeAndAlignAux
                 | true => l.align.bytes
                 | false => 1
               .some (l.size.bytes, a)
-            | false => .none
-          | .none => .none
+            | false => stdlibAdtOpt
+          | .none => stdlibAdtOpt
       match LayoutTable.lookup layouts rTy.layoutIdx with
       | .some l =>
         match layoutHasParamPlaceholder layouts l with

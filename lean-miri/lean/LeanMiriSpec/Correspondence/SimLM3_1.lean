@@ -458,7 +458,8 @@ definitionally by `emptyLayoutTable`). -/
 def PrimLayoutsCoherent (layouts : LayoutTable) : Prop :=
   layoutPointerBytes layouts = 8 ∧
   ∀ idx l, LayoutTable.lookup layouts idx = some l →
-    l.fields = .primitive → l.align.bytes = l.size.bytes
+    (l.fields = .primitive → l.align.bytes = l.size.bytes) ∧
+    layoutHasParamPlaceholder layouts l = false
 
 private theorem nat_ble_eq_false_of_lt {a b : Nat} (h : b < a) : Nat.ble a b = false :=
   Bool.eq_false_iff.mpr fun hle => Nat.not_le.mpr h (Nat.ble_eq.mp hle)
@@ -4813,13 +4814,15 @@ def derefReadNextAllocMap (locals : List LocalSlot) (allocMap : List AllocMapEnt
 theorem resolveTyWithLocalDecls_kind (ld : List LocalDecl) (ly : LayoutTable) (ty : Ty) :
     (resolveTyWithLocalDecls ld ly ty).kind = ty.kind := by
   unfold resolveTyWithLocalDecls
-  split
-  · rfl
-  · split
-    · rfl
-    · split
-      · split <;> rfl
-      · rfl
+  cases ly.entries with
+  | nil => rfl
+  | cons _ _ =>
+    cases isUnresolvedLayoutIdx ly ty.layoutIdx <;> simp only []
+    cases findDeclOrContainerElemTyWithKind? ld ly ty.kind with
+    | some _ => rfl
+    | none =>
+      cases Nat.beq ty.layoutIdx 0 <;> cases ld <;> try rfl
+      cases isPrimitiveScalarKind ty.kind <;> rfl
 
 theorem IsPrimScalarTy.rigidTyEq_iff {pk : RigidTy}
     (h : IsPrimScalarTy { kind := pk, layoutIdx := 0 }) (k : RigidTy) :
@@ -4862,9 +4865,45 @@ private theorem findContainerElemTyWithKind?_kind {ly : LayoutTable} {ld : List 
     · split at hf
       · exact ih hf
       · split at hf
-        · injection hf with h1; rw [← h1]
+        · split at hf
+          · split at hf
+            · exact ih hf
+            · injection hf with h1; rw [← h1]
+          · exact ih hf
         · exact ih hf
     · exact ih hf
+
+private theorem findDeclOrContainerElemTyWithKind?_prim_kind {ld : List LocalDecl}
+    {ly : LayoutTable} {pk : RigidTy}
+    (h : IsPrimScalarTy { kind := pk, layoutIdx := 0 }) {dTy : Ty}
+    (hf : findDeclOrContainerElemTyWithKind? ld ly pk = some dTy) :
+    dTy.kind = pk := by
+  unfold findDeclOrContainerElemTyWithKind? at hf
+  cases hAmb : kindHasAmbiguousLayout ld ly pk with
+  | true => rw [hAmb] at hf; cases hf
+  | false =>
+    rw [hAmb] at hf
+    dsimp only [] at hf
+    cases hf1 : findDeclTyWithKind? ld pk with
+    | none =>
+      rw [hf1] at hf
+      exact findContainerElemTyWithKind?_kind hf
+    | some dt =>
+      rw [hf1] at hf
+      dsimp only [] at hf
+      have hdk := findDeclTyWithKind?_prim_kind h hf1
+      cases hl : LayoutTable.lookup ly dt.layoutIdx with
+      | none =>
+        rw [hl] at hf
+        injection hf with h1; rw [← h1]; exact hdk
+      | some l =>
+        rw [hl] at hf
+        dsimp only [] at hf
+        cases hph : layoutHasParamPlaceholder ly l with
+        | true => rw [hph] at hf; cases hf
+        | false =>
+          rw [hph] at hf
+          injection hf with h1; rw [← h1]; exact hdk
 
 theorem placeTyResolved_deref_rawPtr_prim
     {ld : List LocalDecl} {ly : LayoutTable} {ptrIdx : Local} {ptrDecl : LocalDecl}
@@ -4883,23 +4922,15 @@ theorem placeTyResolved_deref_rawPtr_prim
   rw [hdecl]
   unfold resolveProjectedTyResolved pointeeTyOf
   dsimp only []
-  unfold findDeclOrContainerElemTyWithKind?
-  cases hf1 : findDeclTyWithKind? ld pk with
-  | some dTy =>
-    dsimp only []
-    exact ⟨dTy, rfl, findDeclTyWithKind?_prim_kind hprim hf1⟩
-  | none =>
-    dsimp only []
-    cases hf2 : findContainerElemTyWithKind? ly ld pk with
-    | some dTy =>
-      dsimp only []
-      exact ⟨dTy, rfl, findContainerElemTyWithKind?_kind hf2⟩
-    | none =>
-      dsimp only []
-      refine ⟨_, rfl, ?_⟩
-      split
-      · split <;> rfl
-      · rfl
+  split
+  · exact ⟨_, rfl, rfl⟩
+  · split
+    · exact ⟨_, rfl, rfl⟩
+    · cases hf : findDeclOrContainerElemTyWithKind? ld ly pk with
+      | some dTy =>
+        exact ⟨dTy, rfl, findDeclOrContainerElemTyWithKind?_prim_kind hprim hf⟩
+      | none =>
+        exact ⟨_, rfl, rfl⟩
 
 theorem IsPrimScalarTy.of_kind_eq {ty₁ ty₂ : Ty} (h : IsPrimScalarTy ty₁)
     (hk_eq : ty₂.kind = ty₁.kind) : IsPrimScalarTy ty₂ := by
@@ -4926,7 +4957,7 @@ theorem IsPrimScalarTy.tyByteSize_eq {ty : Ty} (h : IsPrimScalarTy ty)
     (ld : List LocalDecl) (ly : LayoutTable) :
     tyByteSize ld ly ty = some (translateTy ty ly).layout.size.bytes.toNat := by
   have hr_kind := resolveTyWithLocalDecls_kind ld ly ty
-  unfold tyByteSize tyByteSizeAndAlignAux rigidTyByteSize rigidTyKindByteSize translateTy
+  unfold tyByteSize tyByteSizeAndAlignAux rigidTyKindByteSize translateTy
   dsimp only []
   rw [hr_kind]
   rcases h with hk | hk | ⟨it, hk⟩ | ⟨ut, hk⟩
@@ -4962,29 +4993,40 @@ theorem IsPrimScalarTy.tyByteAlign_eq {ty : Ty} (h : IsPrimScalarTy ty)
   dsimp only []
   cases hlook : LayoutTable.lookup ly (resolveTyWithLocalDecls ld ly ty).layoutIdx with
   | none =>
-    simp [hkind_align, hble1]
+    cases isUnresolvedLayoutIdx ly (resolveTyWithLocalDecls ld ly ty).layoutIdx <;>
+      simp [hkind_align, hble1]
   | some l =>
+    have hph : layoutHasParamPlaceholder ly l = false := (hlay.2 _ l hlook).2
     have hsz_r :
         rigidTyByteSize ly (resolveTyWithLocalDecls ld ly ty) =
           some (translateTy ty ly).layout.size.bytes.toNat := by
       unfold rigidTyByteSize
       rw [hr_kind, hrk]
     dsimp only []
-    rw [hsz_r, hkind_align]
-    dsimp only []
-    rw [hble1]
-    rcases h with hk | hk | ⟨_, hk⟩ | ⟨_, hk⟩ <;>
-    · rw [hr_kind, hk]
+    rw [hph]
+    cases hunres : isUnresolvedLayoutIdx ly (resolveTyWithLocalDecls ld ly ty).layoutIdx
+    · dsimp only []
+      rw [hsz_r, hkind_align]
       dsimp only []
-      cases hlf : l.fields <;> dsimp only [] <;> try exact ⟨rfl, rfl⟩
-      cases hunres : isUnresolvedLayoutIdx ly (resolveTyWithLocalDecls ld ly ty).layoutIdx
-      · cases hsz_beq : Nat.beq l.size.bytes (translateTy ty ly).layout.size.bytes.toNat
+      rw [hble1]
+      rcases h with hk | hk | ⟨_, hk⟩ | ⟨_, hk⟩ <;>
+      · rw [hr_kind, hk]
+        dsimp only []
+        cases hlf : l.fields <;> dsimp only [] <;> try exact ⟨rfl, rfl⟩
+        cases hsz_beq : Nat.beq l.size.bytes (translateTy ty ly).layout.size.bytes.toNat
         · exact ⟨rfl, rfl⟩
         · have hal_eq : l.align.bytes = (translateTy ty ly).layout.size.bytes.toNat :=
-            (hlay.2 _ l hlook hlf).trans (Nat.eq_of_beq_eq_true hsz_beq)
+            ((hlay.2 _ l hlook).1 hlf).trans (Nat.eq_of_beq_eq_true hsz_beq)
           rw [hal_eq, hble1]
           exact ⟨rfl, rfl⟩
-      · exact ⟨rfl, rfl⟩
+    · dsimp only []
+      rw [hsz_r, hkind_align]
+      dsimp only []
+      rw [hble1]
+      rcases h with hk | hk | ⟨_, hk⟩ | ⟨_, hk⟩ <;>
+      · rw [hr_kind, hk]
+        dsimp only []
+        cases l.fields <;> exact ⟨rfl, rfl⟩
 
 theorem IsPrimScalarTy.checkTargetPlaceAlign_zero_nil
     {accTy : Ty} (h : IsPrimScalarTy accTy)
@@ -6283,7 +6325,7 @@ theorem step_deref_write_simulation_explicit
       dsimp only [evalPlaceWrite, writePlaceValue]
       rw [hprot]
       dsimp only []
-      rcases hbad with hs | hs <;> simp [hslot_p, hs, hcaller]
+      rcases hbad with hs | hs <;> simp [zeroSizedNonBorrowDerefWriteOk, hslot_p, hs, hcaller]
   rcases hloc_p.rawPtr_immediate_cases hptr_ty (himm_p mls_p hmls_p) with
     ⟨hsp_dead, hmp_dead⟩ | ⟨hsp_un, hmp_un⟩ |
     ⟨sc_p, msc_p, hsp_sc, hsz8_p, hrel_p, hmp_sc⟩ |
@@ -6363,7 +6405,7 @@ theorem step_deref_write_simulation_explicit
         rw [evalRvalue_use_scalarOperand_eq_lm3_1 hstate hframes hop_tf, hop_ok]
         dsimp only []; rw [hstack]
         dsimp only [evalPlaceWrite, writePlaceValue]; rw [hprot]; dsimp only []
-        simp [hslot_p, hsp_sc, hcaller]
+        simp [zeroSizedNonBorrowDerefWriteOk, hslot_p, hsp_sc, hcaller]
       obtain ⟨msg_w, hw_err⟩ := annealWriteMemoryPlace_withoutProv_ub (ly := body.layouts)
         hval_prim (.scalar (.fromScalarInt msc)) (UInt64.ofNat sc_p.bits) mismatch
         { m with stack := ⟨#[tf']⟩ }
@@ -6472,7 +6514,8 @@ theorem step_deref_write_simulation_explicit
           rw [evalRvalue_use_scalarOperand_eq_lm3_1 hstate hframes hop_tf, hop_ok]
           dsimp only []; rw [hstack]
           dsimp only [evalPlaceWrite]
-          rw [hprot, hw_ub]; dsimp only []; rw [hcaller]
+          rw [hprot, hw_ub]; dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+          rw [hslot_p]; dsimp only []; rw [hbor_look]; dsimp only []; rw [hcaller]
         have hm_err : Miri.Interpreter.Step.evalStatement
             (annealStepHooks body.localDecls body.layouts) ()
             (translateStmt ⟨.assign ⟨ptrIdx, .cons .deref .nil⟩ (.use op), span⟩) m =
@@ -14477,7 +14520,8 @@ private theorem step_deref_write_invalid_bool_both_ub
     rw [stepMirFn_eq_of_not_other body s hcal hphase]
     simp only [hbb, hstmt]
     unfold evalStmt; dsimp only []; rw [hrv_c]; dsimp only []; rw [hstate.callStack_nil]; dsimp only [evalPlaceWrite]
-    rw [hprot, hw_ub]; dsimp only []; rw [hcaller]
+    rw [hprot, hw_ub]; dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+    rw [hslot_p]; dsimp only []; rw [hlookup]; dsimp only []; rw [hcaller]
   · have himm_p := himm_ptr tf hframes
     have hm_stmt := evalStatement_assign_use_eq body.localDecls body.layouts
       ⟨ptrIdx, .cons .deref .nil⟩ (.constant c) span m
@@ -22481,7 +22525,20 @@ private theorem spliceSubValueAtByteOffset_scalar_oob_none
     spliceSubValueAtByteOffset? ld td layouts subTyOpt (.scalar oldSc) off accTyOpt (.scalar wSc) =
       none := by
   unfold spliceSubValueAtByteOffset?
-  dsimp only [encodeUntypedValueToBytes, encodeScalarBytes, defaultCodecFuel]
+  dsimp only [encodeSplicePatchBytes?, encodeUntypedValueToBytes, encodeScalarBytes, defaultCodecFuel]
+  rw [nat_beq_eq_false_of_ne (by omega : wSc.sizeBytes ≠ 0)]
+  dsimp only []
+  rw [writeAbstractBytesAt_oob_none _ _ off (by rw [encodeLittleEndianBytes_length]; exact hpos_w)
+    (by rw [encodeLittleEndianBytes_length, encodeLittleEndianBytes_length]; exact hoob)]
+
+private theorem isInBoundsPartialProvSplice_scalar_oob_false
+    (ld td : List LocalDecl) (layouts : LayoutTable) (subTyOpt accTyOpt : Option Ty)
+    (oldSc wSc : MirAst.ScalarInt) (off : Nat)
+    (hpos_w : 1 ≤ wSc.sizeBytes) (hoob : oldSc.sizeBytes < off + wSc.sizeBytes) :
+    isInBoundsPartialProvSplice ld td layouts subTyOpt (.scalar oldSc) off accTyOpt (.scalar wSc) =
+      false := by
+  unfold isInBoundsPartialProvSplice
+  dsimp only [encodeSplicePatchBytes?, encodeUntypedValueToBytes, encodeScalarBytes, defaultCodecFuel]
   rw [nat_beq_eq_false_of_ne (by omega : wSc.sizeBytes ≠ 0)]
   dsimp only []
   rw [writeAbstractBytesAt_oob_none _ _ off (by rw [encodeLittleEndianBytes_length]; exact hpos_w)
@@ -22763,6 +22820,13 @@ theorem step_deref_write_oob_simulation
                   dsimp only [readProjectedForLocal, readProjectedValue]
                   rw [spliceSubValueAtByteOffset_scalar_oob_none _ _ _ _ _ oldSc sc
                     ptrVal.offsetBytes hpos_sc hoob_sc]
+                  rcases h : resolveTyWithLocalDecls body.localDecls body.layouts accTy with ⟨rak, _⟩
+                  cases rak with
+                  | never => rfl
+                  | _ =>
+                    dsimp only []
+                    rw [isInBoundsPartialProvSplice_scalar_oob_false _ _ _ _ _ oldSc sc
+                      ptrVal.offsetBytes hpos_sc hoob_sc]
                 | some pr =>
                   have hpr_eq : pr = (.nil, 0) ∧ ptrVal.offsetBytes = 0 := by
                     unfold resolveStackThinPtrTargetProjWithResidual? at hres
@@ -22784,10 +22848,17 @@ theorem step_deref_write_oob_simulation
                   obtain ⟨rfl, hoff0⟩ := hpr_eq
                   have hspl0 : spliceScalarSlice? oldSc 0 sc = none := by
                     rw [← hoff0]; exact hspl_none
+                  have hoob_sc0 : oldSc.sizeBytes < 0 + sc.sizeBytes := by
+                    rw [← hoff0]; exact hoob_sc
                   dsimp only [readProjectedForLocal, readProjectedValue]
                   simp only [hspl0]
                   rcases h : resolveTyWithLocalDecls body.localDecls body.layouts accTy with ⟨rak, _⟩
-                  cases rak <;> rfl
+                  cases rak with
+                  | never => rfl
+                  | _ =>
+                    dsimp only []
+                    rw [isInBoundsPartialProvSplice_scalar_oob_false _ _ _ _ _ oldSc sc 0
+                      hpos_sc hoob_sc0]
           unfold writePlaceValue
           dsimp only []
           rw [← hd_eq, hpt_res, hslot_p_mid]
@@ -22799,7 +22870,8 @@ theorem step_deref_write_oob_simulation
       rw [stepMirFn_eq_of_not_other body s hcal hphase]
       simp only [hbb, hstmt]
       unfold evalStmt; dsimp only []; rw [hrv_ok]; dsimp only []; rw [hstate.callStack_nil]; dsimp only [evalPlaceWrite]
-      rw [hprot, hw_ub]; dsimp only []; rw [hcaller]
+      rw [hprot, hw_ub]; dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+      rw [hslot_p_mid]; dsimp only []; rw [hlookup]; dsimp only []; rw [hcaller]
 
 
 /-- **`step_deref_write_misaligned_simulation` (`LM-3.1` D4 Misaligned Deref Write UB)**:
@@ -23001,7 +23073,8 @@ theorem step_deref_write_misaligned_simulation
       rw [stepMirFn_eq_of_not_other body s hcal hphase]
       simp only [hbb, hstmt]
       unfold evalStmt; dsimp only []; rw [hrv_ok]; dsimp only []; rw [hstate.callStack_nil]; dsimp only [evalPlaceWrite]
-      rw [hprot, hw_ub]; dsimp only []; rw [hcaller]
+      rw [hprot, hw_ub]; dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+      rw [hslot_p_mid]; dsimp only []; rw [hlookup]; dsimp only []; rw [hcaller]
 
 
 /-- Extended `LM-3.1` state relation supporting `StorageDead(loc); StorageLive(loc)`
@@ -23744,7 +23817,8 @@ theorem step_deref_revived_local_ub_simulation
       have ha_ub : stepMirFn body s = MirStepNode.fail .ub := by
         rw [stepMirFn_eq_of_not_other body s hcal hphase]
         simp only [hbb, hstmt]; unfold evalStmt; dsimp only []; rw [hrv_c]; dsimp only []; rw [hstack]; dsimp only [evalPlaceWrite]
-        rw [hprot, hw_ub]; dsimp only []; rw [hcaller]
+        rw [hprot, hw_ub]; dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+        rw [hslot_p]; dsimp only []; rw [hlookup]; dsimp only []; rw [hcaller]
       exact ⟨by rw [ha_ub, hm_ub]; exact .ub _ _, ha_ub⟩
   · -- (3) Stale dereference WRITE (copy/move local): `*_p = (copy|move) _src`
     have hsrc_prim : IsPrimScalarTy srcDecl.ty := hpt_prim.of_kind_eq hsrc_kind
@@ -23976,7 +24050,8 @@ theorem step_deref_revived_local_ub_simulation
             have ha_ub : stepMirFn body s = MirStepNode.fail .ub := by
               rw [stepMirFn_eq_of_not_other body s hcal hphase]
               simp only [hbb, hstmt]; unfold evalStmt; dsimp only []; rw [hrv_s]; dsimp only []; rw [hstack]; dsimp only [evalPlaceWrite]
-              rw [hprot, hw_ub]; dsimp only []; rw [hcaller]
+              rw [hprot, hw_ub]; dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+              rw [hslot_p_l]; dsimp only []; rw [hlookup]; dsimp only []; rw [hcaller]
             exact ⟨by rw [ha_ub, hm_ub]; exact .ub _ _, ha_ub⟩
 
 /-- **`step_storageDead_storageLive_deref_ub_simulation` (`LM-3.1` D2 Composed 3-Step Revival UB)**:
@@ -25821,7 +25896,8 @@ theorem step_deref_write_invalid_char_simulation
     rw [stepMirFn_eq_of_not_other body s hcal hphase]
     simp only [hbb, hstmt]; unfold evalStmt; dsimp only []
     rw [hrv_c]; dsimp only []; rw [hstate.callStack_nil]; dsimp only [evalPlaceWrite]
-    rw [hprot, hw_ub, hcaller]
+    rw [hprot, hw_ub]; dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]
+    rw [hslot_p]; dsimp only []; rw [hlookup]; dsimp only []; rw [hcaller]
   have hm_ub : ∃ m',
       Miri.Interpreter.Step.step (annealStepHooks body.localDecls body.layouts) () m =
         (m', .error (.undefinedBehavior "writing invalid value")) := by

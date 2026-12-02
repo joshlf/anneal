@@ -607,6 +607,34 @@ theorem sim_lm3_3_retag_uninhabited_ref_ub_step
     (huninhab : rigidTyIsUninhabited 16 pointee = true) :
     stepMirFn (retagPointeeRefBody rk mutability pointee)
       (simState [.uninit, .init .unit, .init val] borrows isProtected) = .fail .ub := by
+  let ld := (retagPointeeRefBody rk mutability pointee).localDecls
+  have hpu :
+      (match thinPtrPointeeTy? ld emptyLayoutTable { kind := .ref mutability pointee, layoutIdx := 0 } with
+       | .some pointeeTy => tyResolvedIsUninhabited ld emptyLayoutTable pointeeTy
+       | .none => rigidTyIsUninhabited 16 pointee) = true := by
+    have hkind : ∀ k, rigidTyIsUninhabited 16 k = true →
+        rigidTyEq (.tuple []) k = false ∧ rigidTyEq (.ref mutability k) k = false := by
+      intro k hk
+      cases k with
+      | tuple fs => cases fs with | nil => cases hk | cons _ _ => exact ⟨rfl, rfl⟩
+      | never | array _ _ | adt _ _ | closure _ _ => exact ⟨rfl, rfl⟩
+      | _ => cases hk
+    obtain ⟨hnu, hnr⟩ := hkind pointee huninhab
+    cases pointee with
+    | never => rfl
+    | tuple _ | array _ _ | adt _ _ | closure _ _ =>
+      dsimp only [thinPtrPointeeTy?, thinPtrPointeeLayoutIdx?, resolveProjectedTyResolved,
+        pointeeTyOf, findDeclOrContainerElemTyWithKind?, kindHasAmbiguousLayout,
+        findDeclTyWithKind?, findContainerElemTyWithKind?,
+        emptyLayoutTable, LayoutTable.lookup, Trusted.Sequence.get?, List.getElem?_nil,
+        ld, retagPointeeRefBody, witBody, declOf, unitT]
+      try rw [hnu]
+      try rw [hnr]
+      cases rigidTyEq _ _ <;>
+        first
+          | (dsimp only [tyResolvedIsUninhabited]; rw [huninhab])
+          | (cases rigidTyEq _ _ <;> (dsimp only [tyResolvedIsUninhabited]; rw [huninhab]))
+    | _ => cases huninhab
   cases val with
   | uninit => rfl
   | aggregate v fs =>
@@ -620,20 +648,26 @@ theorem sim_lm3_3_retag_uninhabited_ref_ub_step
          | .ub => PlaceReadResult.ub
          | .unsupported => PlaceReadResult.unsupported with
        | .ok _ _ =>
-         match rigidTyIsUninhabited 16 pointee with
+         match
+           match thinPtrPointeeTy? ld emptyLayoutTable { kind := .ref mutability pointee, layoutIdx := 0 } with
+           | .some pointeeTy => tyResolvedIsUninhabited ld emptyLayoutTable pointeeTy
+           | .none => rigidTyIsUninhabited 16 pointee with
          | true => MirStepNode.fail .ub
          | false => _
        | .ub => MirStepNode.fail .ub
        | .unsupported => MirStepNode.fail .unsupported) = .fail .ub
     cases valueListContainsUninit fs
-    · dsimp only []; rw [huninhab]
+    · dsimp only []; rw [hpu]
     · rfl
   | _ =>
     change
-      (match rigidTyIsUninhabited 16 pointee with
+      (match
+         match thinPtrPointeeTy? ld emptyLayoutTable { kind := .ref mutability pointee, layoutIdx := 0 } with
+         | .some pointeeTy => tyResolvedIsUninhabited ld emptyLayoutTable pointeeTy
+         | .none => rigidTyIsUninhabited 16 pointee with
        | true => MirStepNode.fail .ub
        | false => _) = .fail .ub
-    rw [huninhab]
+    rw [hpu]
 
 /-- **`sim_lm3_3_retag_inhabited_never_container_zst_step`**: in contrast to
 `sim_lm3_3_retag_uninhabited_ref_ub_step` on `!` and `[!; 1]`, zero-sized
@@ -1214,14 +1248,44 @@ theorem sim_lm3_3_interpreter_deref_write_step
       cases hwp_res : writePlaceValue s.frame.locals s_act.memory.borrows
           ⟨refIdx, .cons .deref .nil⟩ val body.localDecls body.layouts with
       | ub =>
+        have hzst_both :
+            zeroSizedNonBorrowDerefWriteOk s.frame.locals s.memory.borrows s.memory.globals
+              ⟨refIdx, .cons .deref .nil⟩ val body.localDecls body.layouts = false ∧
+            zeroSizedNonBorrowDerefWriteOk s.frame.locals s_act.memory.borrows s_act.memory.globals
+              ⟨refIdx, .cons .deref .nil⟩ val body.localDecls body.layouts = false := by
+          rcases hloc_r.ref_immediate_cases href_ty ((himm_ref tf hframes) mls_r hmls_r) with
+            ⟨hsr, _⟩ | ⟨hsr, _⟩ | ⟨_, _, hsr, _⟩ | ⟨ptrVal, _, hsr, hptrRel, _⟩
+          · exact ⟨by simp [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr],
+              by simp [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr]⟩
+          · exact ⟨by simp [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr],
+              by simp [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr]⟩
+          · exact ⟨by simp [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr],
+              by simp [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections, hslot_r_s, hsr]⟩
+          · have hsr_full : get? s.frame.locals refIdx = some (.init (.ptr ptrVal 8)) :=
+              hslot_r_s.trans (congrArg some hsr)
+            obtain ⟨_, _, _, _, _, _, ⟨e_am, he_am, htag_am, _⟩⟩ := hptrRel
+            obtain ⟨e, he, rfl⟩ := List.mem_map.mp he_am
+            have hlook_tm := lookupTreeMapByTag_of_mem_nodup hnodup_tm he htag_am
+            have hlook_s : lookupBorrow s.memory.borrows ptrVal.tag = some e.toBorrowEntry := by
+              rw [hbor_s, lookupBorrow_map_toBorrowEntry_treeMap, hlook_tm]; rfl
+            have he_act : actAllocEntry e ∈ am_act := List.mem_map_of_mem he
+            have hlook_a :
+                lookupBorrow s_act.memory.borrows ptrVal.tag =
+                  some (actAllocEntry e).toBorrowEntry := by
+              rw [hbor_a, ← htag_am]
+              exact lookupBorrow_map_toBorrowEntry_of_nodup halloc_a.tags_nodup he_act
+            exact ⟨by dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]; rw [hsr_full]; dsimp only []; rw [hlook_s],
+              by dsimp only [zeroSizedNonBorrowDerefWriteOk, stripTransparentProjections]; rw [hsr_full]; dsimp only []; rw [hlook_a]⟩
         have ha_s : stepMirFn body s = .fail .ub := by
           rw [hs_step]; unfold evalStmt; dsimp only []
           rw [hrv_s, hop_eq.trans hop_res]; dsimp only [evalPlaceWrite]
-          rw [hprot, hstack]; dsimp only []; rw [hwp_eq.trans hwp_res, hcaller]
+          rw [hprot, hstack]; dsimp only []; rw [hwp_eq.trans hwp_res]; dsimp only []
+          rw [hzst_both.1]; dsimp only []; rw [hcaller]
         have ha_a : stepMirFn body s_act = .fail .ub := by
           rw [ha_step]; unfold evalStmt; rw [hfa]; dsimp only []
           rw [hrv_a, hop_res]; dsimp only [evalPlaceWrite]
-          rw [hprot_a, hstack_a]; dsimp only []; rw [hwp_res, hcaller_a]
+          rw [hprot_a, hstack_a]; dsimp only []; rw [hwp_res]; dsimp only []
+          rw [hzst_both.2]; dsimp only []; rw [hcaller_a]
         rw [ha_a] at hsim; rw [ha_s]
         cases hsim with | ub m' msg => exact .ub _ m' msg
       | unsupported =>

@@ -2474,8 +2474,7 @@ theorem PureMirModularConverges.call_poly_external_spec_pureTarget
   have h_rt := resolvePureCalleeTarget_ok_target h_res_pure
   subst h_rt
   refine PureMirModularConverges.call_modular_resolved
-    (resolvedTarget := { defPath := targetDefPath, typeArgs := expectedTypeArgs, fnSig := .none, isIndirect := false,
-      constArgs := resolvePureCalleeConstArgs func })
+    (resolvedTarget := { defPath := targetDefPath, typeArgs := expectedTypeArgs, fnSig := .none, isIndirect := false, constArgs := resolvePureCalleeConstArgs func })
     h_sub h_phase h_bb h_end h_term h_dst_pure h_args_pure
     (fun m _ => by
       rw [resolveCallTarget_eq_of_extractPureCalleeTarget
@@ -2568,8 +2567,7 @@ theorem PureMirModularConverges.call_intrinsic_pureTarget
   have h_rt := resolvePureCalleeTarget_ok_target h_res_pure
   subst h_rt
   refine PureMirModularConverges.call_modular_resolved
-    (resolvedTarget := { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
-      constArgs := resolvePureCalleeConstArgs func })
+    (resolvedTarget := { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false, constArgs := resolvePureCalleeConstArgs func })
     (calleePost := (· = retVal))
     h_sub h_phase h_bb h_end h_term h_dst_pure h_args_pure
     (fun m _ => by
@@ -2924,8 +2922,7 @@ theorem PureMirModularConverges.tailCall_poly_external_spec_pureTarget
   exact PureMirModularConverges.tailCall_modular_resolved
     (subContract := polyExternalSpecCallContract targetDefPath expectedTypeArgs
       sidecarBody extraPre extraPost)
-    (resolvedTarget := { defPath := targetDefPath, typeArgs := expectedTypeArgs, fnSig := .none, isIndirect := false,
-      constArgs := resolvePureCalleeConstArgs func })
+    (resolvedTarget := { defPath := targetDefPath, typeArgs := expectedTypeArgs, fnSig := .none, isIndirect := false, constArgs := resolvePureCalleeConstArgs func })
     h_sub
     h_phase h_bb h_end h_term h_args_pure
     (fun m _ => by
@@ -2996,8 +2993,7 @@ theorem PureMirModularConverges.tailCall_intrinsic_pureTarget
   subst h_rt
   exact PureMirModularConverges.tailCall_modular_resolved
     (subContract := pureRustIntrinsicContract pointerBytes ubChecksEnabled rtEval)
-    (resolvedTarget := { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false,
-      constArgs := resolvePureCalleeConstArgs func })
+    (resolvedTarget := { defPath := defPath, typeArgs := typeArgs, fnSig := .none, isIndirect := false, constArgs := resolvePureCalleeConstArgs func })
     h_sub
     h_phase h_bb h_end h_term h_args_pure
     (fun m _ => by
@@ -10521,7 +10517,7 @@ private theorem evalCopyUnionBytes_stepCtxCB
       | exact stepCtxCB_fail | exact stepCtxCB_unsupported
       | exact stepCtxCB_advance rfl rfl (CallerBodiesEq.refl _)
       | exact stepCtxCB_mk rfl (CallerBodiesEq.refl _))
-    | exact commitCopyDstPlaceWrite_stepCtxCB ..
+    | exact ⟨(commitCopyDstPlaceWrite_stepCtxCB ..).1, commitCopyDstPlaceWrite_callerBodies ..⟩
     | split)
 
 theorem evalCopyUnionBytes_callerBodies (s : MachineState) (src dst : Operand)
@@ -10960,25 +10956,18 @@ private theorem evalStmt_retag_stepCtxCB
   | unsupported => exact stepCtxCB_unsupported
   | ok val locals' =>
     dsimp (config := { zeta := false }) only
-    extract_lets placeTyOpt isMutRefPlace _elemSz _pointeeBytes checkGlobalRetagL retagPtrValL _protId _srcM checkGlobalRetagR retagPtrValR
+    extract_lets _ptrBytes placeTyOpt isMutRefPlace _isRefPlace _refPlaceTyOpt checkGlobalRetagL retagPtrValL _protId _srcM checkGlobalRetagR retagPtrValR
     have h_cg : ∀ ptrOrFatVal ptrVal,
         StepCtxCB c ac ti s.memory.callStack
           (checkGlobalRetagL ptrOrFatVal ptrVal) (checkGlobalRetagR ptrOrFatVal ptrVal) := by
       intro ptrOrFatVal ptrVal
-      dsimp (config := { zeta := false }) only [checkGlobalRetagL, checkGlobalRetagR]
-      cases lookupGlobalAlloc s.memory.globals ptrVal.allocId with
-      | some alloc =>
-        dsimp (config := { zeta := false }) only
-        extract_lets mutOk boundsOk
-        cases Bool.and mutOk boundsOk with
-        | true => exact stepCtxCB_advance rfl rfl (CallerBodiesEq.refl _)
-        | false => exact stepCtxCB_fail
-      | none =>
-        dsimp (config := { zeta := false }) only
-        extract_lets isNonNullEmptySlice
-        cases isNonNullEmptySlice with
-        | true => exact stepCtxCB_advance rfl rfl (CallerBodiesEq.refl _)
-        | false => exact stepCtxCB_fail
+      dsimp only [checkGlobalRetagL, checkGlobalRetagR]
+      repeat' (first
+        | contradiction
+        | with_reducible (first
+          | exact stepCtxCB_fail | exact stepCtxCB_unsupported
+          | exact stepCtxCB_advance rfl rfl (CallerBodiesEq.refl _))
+        | split)
     have h_rp : ∀ ptrVal sz allowGlobal,
         StepCtxCB c ac ti s.memory.callStack
           (retagPtrValL ptrVal sz allowGlobal) (retagPtrValR ptrVal sz allowGlobal) := by
@@ -11032,27 +11021,33 @@ private theorem evalStmt_retag_stepCtxCB
           cases rk <;> first | exact stepCtxCB_fail | exact stepCtxCB_unsupported | exact stepCtxCB_advance rfl rfl (CallerBodiesEq.refl _)
         | ref _ pointee =>
           dsimp (config := { zeta := false }) only
-          cases rigidTyIsUninhabited 16 pointee with
+          extract_lets pointeeUninhabited
+          cases pointeeUninhabited with
           | true => exact stepCtxCB_fail
           | false =>
             dsimp (config := { zeta := false }) only
             cases val with
             | ptr ptrVal sz => exact h_rp ptrVal sz true
             | scalar sc =>
-              dsimp (config := { zeta := false }) only
-              cases Bool.and (rigidTyIsZeroSized 16 pointee) (Bool.not (Nat.beq sc.bits 0)) with
-              | true => exact stepCtxCB_advance rfl rfl (CallerBodiesEq.refl _)
-              | false => exact stepCtxCB_fail
+              clear_value _refPlaceTyOpt
+              repeat' (first
+                | contradiction
+                | with_reducible (first
+                  | exact stepCtxCB_fail | exact stepCtxCB_unsupported
+                  | exact stepCtxCB_advance rfl rfl (CallerBodiesEq.refl _))
+                | split
+                | dsimp (config := { zetaDelta := false }) only)
             | aggregate v fs =>
-              try dsimp (config := { zeta := false }) only
+              clear_value _refPlaceTyOpt
               repeat' (first
                 | contradiction
                 | with_reducible (first
                   | exact stepCtxCB_fail | exact stepCtxCB_unsupported
                   | exact stepCtxCB_advance rfl rfl (CallerBodiesEq.refl _)
                   | exact h_cg _ _)
-                | split)
-            | _ => first | exact stepCtxCB_fail | exact stepCtxCB_advance rfl rfl (CallerBodiesEq.refl _)
+                | split
+                | dsimp (config := { zetaDelta := false }) only)
+            | _ => first | exact stepCtxCB_fail | exact stepCtxCB_unsupported | exact stepCtxCB_advance rfl rfl (CallerBodiesEq.refl _)
         | _ =>
           dsimp (config := { zeta := false }) only
           cases val with
@@ -12357,6 +12352,7 @@ private theorem frameWrite_commit_mapMem
   cases opt with
   | none => exact hNone.symm
   | some tl =>
+    dsimp only
     rw [commitForeignFrameLocals_withCalleeCtx]
     cases commitForeignFrameLocals mem ft tl <;> rfl
 
@@ -12445,6 +12441,7 @@ private theorem frameWrite_commit_callerBodies {locals locals₂ : List LocalSlo
   cases opt with
   | none => exact False.elim (hNone locals₂ mem₂ h)
   | some tl =>
+    dsimp only at h
     cases hC : commitForeignFrameLocals mem ft tl with
     | none => rw [hC] at h; cases h
     | some m₂ =>
@@ -12562,10 +12559,11 @@ private theorem evalAtomicStackOp_stepCtxCB
     | ub => exact stepCtxCB_fail
     | unsupported => exact stepCtxCB_unsupported
     | ok locals₂ mem₂ =>
-      exact writeAtomicIntrinsicReturn_stepCtxCB c ac ti
+      dsimp only [FrameWriteResult.mapMem]
+      have hcb := atomicStackTypedStore_callerBodies hSt
+      exact writeAtomicIntrinsicReturn_stepCtxCB c ac ti (cs := s.memory.callStack)
         { s with memory := { mem₂ with borrows := borrows₂ } }
-        locals₂ destination targetBb retVal bodyLocalDecls bodyLayouts
-        (atomicStackTypedStore_callerBodies hSt)
+        locals₂ destination targetBb retVal bodyLocalDecls bodyLayouts hcb
   have h_load :
       atomicStackTypedLoad cls sz ptrBytes locals'
           (Memory.withCalleeCtx c ac ti s.memory) entry dstPtr elemTy
@@ -16618,7 +16616,7 @@ theorem evalTerminator_call_nonSelectIntrinsic (s : MachineState) (cur : Capture
     (hKind : classifyRustIntrinsic? defPath = some kind)
     (hNonSelect : isNonSelectIntrinsicOpt (some kind) = true)
     (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
-    (hNotAtomic : isAtomicIntrinsicKind kind = false := rfl) :
+    (hNotAtomic : isAtomicIntrinsicKind kind = false := by decide) :
     evalTerminator s
       { kind := .call func argOps destination (some targetBb) unwind, span := span }
       (some cur) =
@@ -17155,7 +17153,7 @@ theorem stepMirFn_call_nonSelectIntrinsic {body cur : CapturedMir} {s : MachineS
     (hKind : classifyRustIntrinsic? defPath = some kind)
     (hNonSelect : isNonSelectIntrinsicOpt (some kind) = true)
     (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
-    (hNotAtomic : isAtomicIntrinsicKind kind = false := rfl) :
+    (hNotAtomic : isAtomicIntrinsicKind kind = false := by decide) :
     stepMirFn body s =
       evalNonSelectIntrinsicCall kind s
         { defPath := defPath, typeArgs := typeArgs, fnSig := none, isIndirect := false }
@@ -17201,7 +17199,7 @@ theorem mirStep_call_nonSelectIntrinsic_fail {body cur : CapturedMir} {s : Machi
         cur.localDecls cur.layouts argOps argVals locals' destination targetBb =
       MirStepNode.fail fk)
     (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
-    (hNotAtomic : isAtomicIntrinsicKind kind = false := rfl) :
+    (hNotAtomic : isAtomicIntrinsicKind kind = false := by decide) :
     stepMirFn body s = MirStepNode.fail fk ∧ mirStep body s = .fault := by
   have hStep : stepMirFn body s = MirStepNode.fail fk :=
     (stepMirFn_call_nonSelectIntrinsic hCur hPhase hBb hEnd hTerm hCallee hArgs hNoOverride
@@ -17243,7 +17241,7 @@ theorem mirStep_call_nonSelectIntrinsic_write_local {body cur : CapturedMir} {s 
     (hLive : slotLive slot = true)
     (hSet : set? locals' dstLoc (.init retVal) = some updatedLocals)
     (hNotMem : kind ≠ .copyNonOverlapping ∧ kind ≠ .writeBytes := by constructor <;> intro h <;> cases h)
-    (hNotAtomic : isAtomicIntrinsicKind kind = false := rfl) :
+    (hNotAtomic : isAtomicIntrinsicKind kind = false := by decide) :
     let s' : MachineState :=
       { frame := { s.frame with blockIdx := targetBb, stmtIdx := 0, locals := updatedLocals }
         memory :=

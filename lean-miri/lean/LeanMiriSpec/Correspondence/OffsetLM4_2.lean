@@ -1118,7 +1118,8 @@ theorem evalTerminator_stage1_arithOffset_call
   | ok vs locals' =>
     simp only [hcallee]
     dsimp only [isDirectExactDivTarget, stringEq, listByteEq, evalDirectRustIntrinsic?,
-      classifyRustIntrinsic?, evalNonSelectIntrinsicCall, resolveIntrinsicPointeeTy?]
+      classifyRustIntrinsic?, evalInlineIntrinsicCall, evalNonSelectIntrinsicCall,
+      resolveIntrinsicPointeeTy?]
     rw [intrinsicRigidTyByteSize_of_rigidTyKindByteSize _ _ helem]
     rfl
   | ub => rfl

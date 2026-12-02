@@ -8051,7 +8051,6 @@ private theorem copyTyByteSize_of_primScalar
   rw [hr]
   rcases hprim with hk | hk | ⟨it, hk⟩ | ⟨ut, hk⟩ <;> (
     rw [hk] at hsz ⊢
-    unfold rigidTyByteSize
     dsimp only
     first | exact hsz | rw [hsz])
 

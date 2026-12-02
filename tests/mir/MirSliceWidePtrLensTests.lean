@@ -1335,6 +1335,7 @@ theorem withCallees_only_callees (m : Memory) :
       (Memory.withCallees [helper1Mir] m).callStack = m.callStack ∧
       (Memory.withCallees [helper1Mir] m).activeCallee = m.activeCallee ∧
       (Memory.withCallees [helper1Mir] m).activeProtectors = m.activeProtectors ∧
+      (Memory.withCallees [helper1Mir] m).rootUnwindCeiling = m.rootUnwindCeiling ∧
       (Memory.withCallees [helper1Mir] m).nextAllocId = m.nextAllocId ∧
       (Memory.withCallees [helper1Mir] m).nextTag = m.nextTag ∧
       (Memory.withCallees [helper1Mir] m).nextProtector = m.nextProtector ∧
@@ -1342,7 +1343,8 @@ theorem withCallees_only_callees (m : Memory) :
   ⟨Memory.withCallees_callees _ _, Memory.withCallees_borrows _ _, Memory.withCallees_globals _ _,
     Memory.withCallees_callerLocals _ _, Memory.withCallees_fnPtrs _ _,
     Memory.withCallees_traitImpls _ _, Memory.withCallees_callStack _ _,
-    Memory.withCallees_activeCallee _ _, Memory.withCallees_activeProtectors _ _, rfl, rfl, rfl, rfl⟩
+    Memory.withCallees_activeCallee _ _, Memory.withCallees_activeProtectors _ _,
+    Memory.withCallees_rootUnwindCeiling _ _, rfl, rfl, rfl, rfl⟩
 
 /-- The narrowed initial state differs from the full one only in its memory's callee table. -/
 theorem narrowed_init_state :

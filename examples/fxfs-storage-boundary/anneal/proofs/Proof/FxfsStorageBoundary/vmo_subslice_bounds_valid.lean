@@ -199,11 +199,21 @@ theorem subsliceBorrow_of_run {base len s e : Nat} (h_se : s ≤ e) (h_el : e �
     (hNoBorrow : lookupBorrow mem.borrows buf.1.tag = none)
     (hAlloc : lookupGlobalAlloc mem.globals buf.1.allocId = some alloc)
     (hMut : isMut = true → alloc.mutability = .mut)
-    (hSz : tyByteSize .nil layouts
-      { kind := elemKind,
-        layoutIdx := match LayoutTable.lookup layouts pIdx with
-          | some { fieldLayouts := flIdx :: _, .. } => flIdx
-          | _ => unresolvedLayoutIdx layouts } = some 1) :
+    (hSz : match sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx } with
+      | some elemTy => tyByteSize localDecls layouts elemTy = some 1
+      | none => False)
+    (hInhab : checkPerm = true →
+      match sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx } with
+      | some elemTy => tyResolvedIsUninhabited localDecls layouts elemTy = false
+      | none => True := by intro _; rfl)
+    (hDerefAlign : checkPerm = true →
+      checkDerefAlign localDecls layouts
+        (sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx })
+        buf.1.offsetBytes = true := by intro _; rfl)
+    (hGlobAlign : checkPerm = true →
+      checkGlobalAllocAlign localDecls layouts
+        (sliceOrArrayElemTy? localDecls layouts { kind := .slice elemKind, layoutIdx := pIdx })
+        alloc buf.1.offsetBytes = true := by intro _; rfl) :
     ∃ end_off : Nat,
       ret = .scalar ⟨end_off, 8⟩ ∧
       evalSliceFatPtrDerefBorrow locals mem buf.1 (layoutPointerBytes layouts)
@@ -217,7 +227,7 @@ theorem subsliceBorrow_of_run {base len s e : Nat} (h_se : s ≤ e) (h_el : e �
   have h_ret := ret_of_run h_se h_el h_bound h_run
   obtain ⟨h_eval, h_view⟩ := SliceTypedAt.evalSliceFatPtrDerefBorrow_subslice h_buf locals mem
     perm isMut elemKind pIdx layouts checkPerm localDecls accessedTyOpt checkResultRefAlign s e
-    h_se (by omega) hNoBorrow hAlloc hMut hSz
+    h_se (by omega) hNoBorrow hAlloc hMut hSz hInhab hDerefAlign hGlobAlign
   have h_sub : base + (e - s) - base = e - s := by omega
   refine ⟨base + (e - s), h_ret, ?_, ?_⟩
   · rw [h_sub]

@@ -1547,7 +1547,7 @@ def literalDiscrBits? : Operand → Option Nat
 
 /-- Literal `bool` recognizer (a special case of `literalDiscrBits?`). -/
 def literalBool? : Operand → Option Bool
-  | .constant { ty := { kind := .bool, .. }, val := .scalar (.int si) } =>
+  | .constant { ty := { kind := .bool, .. }, val := .scalar (.int si), .. } =>
     if si.bits = 0 then some false else if si.bits = 1 then some true else none
   | _ => none
 
@@ -1555,7 +1555,7 @@ def literalBool? : Operand → Option Bool
 theorem literalDiscrBits_of_literalBool {op : Operand} {b : Bool}
     (h : literalBool? op = some b) : literalDiscrBits? op = some (if b then 1 else 0) := by
   match op, h with
-  | .constant { ty := { kind := .bool, .. }, val := .scalar (.int si) }, h =>
+  | .constant { ty := { kind := .bool, .. }, val := .scalar (.int si), .. }, h =>
     simp only [literalBool?] at h
     simp only [literalDiscrBits?]
     by_cases h0 : si.bits = 0

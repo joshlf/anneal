@@ -362,29 +362,35 @@ def assignDstStep
             localDecls layouts locals₁ mem₁.borrows dst restProj mem₁.callStack
         MirStepNode.step (advanceStmt s locals₂ { mem₁ with borrows := borrows' })
     | .ub =>
-      match mem₁.callStack with
-      | .nil =>
-        match mem₁.callerLocals with
-        | .nil => MirStepNode.fail .ub
+      match
+        zeroSizedNonBorrowDerefWriteOk
+          locals₁ mem₁.borrows mem₁.globals dst val localDecls layouts
+      with
+      | true => MirStepNode.step (advanceStmt s locals₁ mem₁)
+      | false =>
+        match mem₁.callStack with
+        | .nil =>
+          match mem₁.callerLocals with
+          | .nil => MirStepNode.fail .ub
+          | _ :: _ =>
+            match
+              evalCallerPlaceWrite
+                locals₁ mem₁.callerLocals mem₁.borrows dst val mem₁.activeProtectors
+            with
+            | .ok callerLocals' =>
+              match derefWriteTreeUB locals₁ mem₁.borrows dst with
+              | true => MirStepNode.fail .ub
+              | false =>
+                let borrows' :=
+                  invalidateDerefWriteBorrows
+                    locals₁ mem₁.borrows dst restProj mem₁.callerLocals
+                MirStepNode.step
+                  (advanceStmt s locals₁
+                    { mem₁ with borrows := borrows', callerLocals := callerLocals' })
+            | .ub => MirStepNode.fail .ub
+            | .unsupported => MirStepNode.unsupported
         | _ :: _ =>
-          match
-            evalCallerPlaceWrite
-              locals₁ mem₁.callerLocals mem₁.borrows dst val mem₁.activeProtectors
-          with
-          | .ok callerLocals' =>
-            match derefWriteTreeUB locals₁ mem₁.borrows dst with
-            | true => MirStepNode.fail .ub
-            | false =>
-              let borrows' :=
-                invalidateDerefWriteBorrows
-                  locals₁ mem₁.borrows dst restProj mem₁.callerLocals
-              MirStepNode.step
-                (advanceStmt s locals₁
-                  { mem₁ with borrows := borrows', callerLocals := callerLocals' })
-          | .ub => MirStepNode.fail .ub
-          | .unsupported => MirStepNode.unsupported
-      | _ :: _ =>
-        evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts
+          evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts
     | .unsupported => MirStepNode.unsupported
   | .opaqueCast _ :: _, .nil =>
     match get? locals₁ dst.local_ with
@@ -478,6 +484,23 @@ theorem evalStmt_frames (s : MachineState) (stmt : Statement) (localDecls : List
     exact framesStep_of_ctx_fixed
       (MirLiftCore.evalStmt_calleeCtx_preserved s _ localDecls layouts rfl)
 
+private theorem evalInlineIntrinsicCall_frames (kind : RustIntrinsicKind) (s : MachineState)
+    (target : ResolvedCallTarget) (bodyLocalDecls : List LocalDecl) (bodyLayouts : LayoutTable)
+    (argOps : List Operand) (argVals : List Value) (locals' : List LocalSlot)
+    (destination : Place) (targetBb : BasicBlockIdx) :
+    FramesStep s
+      (evalInlineIntrinsicCall kind s target bodyLocalDecls bodyLayouts argOps argVals locals'
+        destination targetBb) := by
+  unfold evalInlineIntrinsicCall
+  cases kind <;> first
+    | exact framesStep_of_ctx_fixed
+        (MirLiftCore.evalCopyNonOverlappingCall_calleeCtx_preserved _ _ _ _ _ _ _ _)
+    | exact framesStep_of_ctx_fixed
+        (MirLiftCore.evalWriteBytesCall_calleeCtx_preserved _ _ _ _ _ _ _ _ _)
+    | exact framesStep_of_ctx_fixed
+        (MirLiftCore.evalAtomicIntrinsicCall_calleeCtx_preserved _ _ _ _ _ _ _ _ _ _)
+    | exact evalNonSelectIntrinsicCall_frames _ _ _ _ _ _ _ _ _ _
+
 /-- Every trusted direct compiler-intrinsic step — including the `const_eval_select`
 runtime callee, which is resolved through the trusted `lookupCallee s.memory.callees` and
 entered with `pushCalleeFrame` — frames its state. -/
@@ -497,6 +520,7 @@ theorem evalDirectRustIntrinsic?_frames {s : MachineState} {currentBody : Option
       | exact True.intro
       | exact framesStep_step rfl rfl
       | exact writeIntrinsicScalarResult_frames _ _ _ _ _
+      | exact evalInlineIntrinsicCall_frames _ _ _ _ _ _ _ _ _ _
       | exact evalNonSelectIntrinsicCall_frames _ _ _ _ _ _ _ _ _ _
       | exact applyUnwindAction_frames ‹_›
       | (dsimp only)
@@ -511,7 +535,7 @@ theorem evalDirectRustIntrinsic?_frames {s : MachineState} {currentBody : Option
       (MirLiftCore.evalWriteBytesCall_calleeCtx_preserved _ _ _ _ _ _ _ _ _)
   · injection h with h
     subst h
-    exact evalNonSelectIntrinsicCall_frames _ _ _ _ _ _ _ _ _ _
+    exact evalInlineIntrinsicCall_frames _ _ _ _ _ _ _ _ _ _
 
 /-- Root tail-call entry relocation (`tailCalleeEntryMemory` / `relocateRootCallerReferents`)
 keeps the callee table. -/
@@ -1894,21 +1918,28 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_lookup {cone : List DefPath}
           bodyLayouts argOps argVals locals' destination targetBb)
         (MirLiftCore.evalNonSelectIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
-    cases kind with
-    | constEvalSelect => cases h_cl
-    | copyNonOverlapping =>
-      exact nodeSuccs_closedInvLookup_of_ctx h_inv
-        (MirLiftCore.evalCopyNonOverlappingCall_calleeCtx_preserved s bodyLocalDecls bodyLayouts
+    have h_atomic : ∀ k, MirLiftCore.NodeSuccs (ClosedInvLookup cone root tbl)
+        (evalAtomicIntrinsicCall k s target bodyLocalDecls bodyLayouts argOps argVals locals'
+          destination targetBb) := fun k =>
+      nodeSuccs_closedInvLookup_of_ctx h_inv
+        (MirLiftCore.evalAtomicIntrinsicCall_calleeCtx_preserved k s target bodyLocalDecls
+          bodyLayouts argOps argVals locals' destination targetBb)
+        (MirLiftCore.evalAtomicIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
-        (MirLiftCore.evalCopyNonOverlappingCall_callerBodies s bodyLocalDecls bodyLayouts
-          argOps argVals locals' destination targetBb)
-    | writeBytes =>
-      exact nodeSuccs_closedInvLookup_of_ctx h_inv
-        (MirLiftCore.evalWriteBytesCall_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
-          argOps argVals locals' destination targetBb)
-        (MirLiftCore.evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
-          argOps argVals locals' destination targetBb)
-    | _ => exact h_step _
+    cases kind <;> first
+      | exact False.elim (Bool.false_ne_true h_cl)
+      | exact nodeSuccs_closedInvLookup_of_ctx h_inv
+          (MirLiftCore.evalCopyNonOverlappingCall_calleeCtx_preserved s bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb)
+          (MirLiftCore.evalCopyNonOverlappingCall_callerBodies s bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb)
+      | exact nodeSuccs_closedInvLookup_of_ctx h_inv
+          (MirLiftCore.evalWriteBytesCall_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb)
+          (MirLiftCore.evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb)
+      | (unfold evalInlineIntrinsicCall; exact h_atomic _)
+      | (unfold evalInlineIntrinsicCall; exact h_step _)
 
 theorem nodeSuccs_evalTerminatorLookup {cone : List DefPath} {root : CapturedMir}
     {tbl : OpaqueCalleeTable} {s : MachineState} {term : Terminator}
@@ -2484,21 +2515,28 @@ theorem nodeSuccs_evalDirectRustIntrinsic?_lookupPoly {cone : List DefPath}
           bodyLayouts argOps argVals locals' destination targetBb)
         (MirLiftCore.evalNonSelectIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
-    cases kind with
-    | constEvalSelect => cases h_cl
-    | copyNonOverlapping =>
-      exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
-        (MirLiftCore.evalCopyNonOverlappingCall_calleeCtx_preserved s bodyLocalDecls bodyLayouts
+    have h_atomic : ∀ k, MirLiftCore.NodeSuccs (ClosedInvLookupPoly cone root tbl ti)
+        (evalAtomicIntrinsicCall k s target bodyLocalDecls bodyLayouts argOps argVals locals'
+          destination targetBb) := fun k =>
+      nodeSuccs_closedInvLookupPoly_of_ctx h_inv
+        (MirLiftCore.evalAtomicIntrinsicCall_calleeCtx_preserved k s target bodyLocalDecls
+          bodyLayouts argOps argVals locals' destination targetBb)
+        (MirLiftCore.evalAtomicIntrinsicCall_callerBodies k s target bodyLocalDecls bodyLayouts
           argOps argVals locals' destination targetBb)
-        (MirLiftCore.evalCopyNonOverlappingCall_callerBodies s bodyLocalDecls bodyLayouts
-          argOps argVals locals' destination targetBb)
-    | writeBytes =>
-      exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
-        (MirLiftCore.evalWriteBytesCall_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
-          argOps argVals locals' destination targetBb)
-        (MirLiftCore.evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
-          argOps argVals locals' destination targetBb)
-    | _ => exact h_step _
+    cases kind <;> first
+      | exact False.elim (Bool.false_ne_true h_cl)
+      | exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
+          (MirLiftCore.evalCopyNonOverlappingCall_calleeCtx_preserved s bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb)
+          (MirLiftCore.evalCopyNonOverlappingCall_callerBodies s bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb)
+      | exact nodeSuccs_closedInvLookupPoly_of_ctx h_inv
+          (MirLiftCore.evalWriteBytesCall_calleeCtx_preserved s target bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb)
+          (MirLiftCore.evalWriteBytesCall_callerBodies s target bodyLocalDecls bodyLayouts
+            argOps argVals locals' destination targetBb)
+      | (unfold evalInlineIntrinsicCall; exact h_atomic _)
+      | (unfold evalInlineIntrinsicCall; exact h_step _)
 
 theorem nodeSuccs_evalTerminatorLookupPoly {cone : List DefPath} {root : CapturedMir}
     {tbl t₂ : OpaqueCalleeTable} {ti : List TraitImplEntry} {s : MachineState} {term : Terminator}
