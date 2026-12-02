@@ -171,8 +171,8 @@ theorem evalRvalue_keepsCtx (locals : List LocalSlot) (rv : Rvalue) (mem : Memor
     RvalueKeepsCtx mem (evalRvalue locals rv mem localDecls layouts) := by
   cases h_free : MirLiftCore.Rvalue.calleeQueryFree rv with
   | true =>
-    have hfix := MirLiftCore.evalRvalue_withCalleeCtx mem.callees mem.activeCallee
-      mem.traitImpls locals rv mem localDecls layouts h_free
+    have hfix := (Anneal.PureMirExec.CalleeCtxCore.evalRvalue_rvCtxCS mem.callees mem.activeCallee
+      mem.traitImpls locals rv mem localDecls layouts (Or.inr ⟨rfl, rfl⟩)).1
     change evalRvalue locals rv mem localDecls layouts = _ at hfix
     revert hfix
     cases evalRvalue locals rv mem localDecls layouts with
@@ -454,10 +454,21 @@ theorem assignDstStep_frames {s : MachineState} {dst : Place} {val : Value}
     have hg : MirLiftCore.Memory.withCalleeCtx s.memory.callees s.memory.activeCallee
         s.memory.traitImpls mem₁ = mem₁ := by
       rw [← h.1, ← h.2.1, ← h.2.2]
-    have hfix := MirLiftCore.evalForeignFrameDerefWrite_withCalleeCtx s.memory.callees
-      s.memory.activeCallee s.memory.traitImpls s locals₁ mem₁ dst restProj val localDecls
-      layouts
-    rw [MirLiftCore.MachineState.withCalleeCtx_self, hg] at hfix
+    have hfix :
+        evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts =
+          MirLiftCore.MirStepNode.mapMem
+            (MirLiftCore.Memory.withCalleeCtx s.memory.callees s.memory.activeCallee
+              s.memory.traitImpls)
+            (evalForeignFrameDerefWrite s locals₁ mem₁ dst restProj val localDecls layouts) := by
+      unfold evalForeignFrameDerefWrite
+      have hfw := MirLiftCore.foreignFrameDerefWrite_withCalleeCtx s.memory.callees
+        s.memory.activeCallee s.memory.traitImpls locals₁ mem₁ dst restProj val localDecls layouts
+      rw [hg] at hfw
+      rw [hfw]
+      cases foreignFrameDerefWrite locals₁ mem₁ dst restProj val localDecls layouts with
+      | ok l2 m2 => rfl
+      | ub => rfl
+      | unsupported => rfl
     exact framesStep_of_ctx_fixed hfix
   unfold assignDstStep assignNonDerefStep
   repeat' (first
