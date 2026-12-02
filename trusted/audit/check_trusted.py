@@ -192,51 +192,77 @@ def resolve_downstream_jobs(value, fast: bool) -> int:
     return value
 
 
-# `SA_NOCLDWAIT`, and whether `struct sigaction` is laid out the way glibc
-# and musl lay it out on 64-bit x86 and Arm Linux: the handler, a 1024-bit
-# mask, the `int` flags, the restorer.
+# `SA_NOCLDWAIT` and Linux `SYS_rt_sigaction` numbers on 64-bit x86 and Arm.
+# Querying the kernel syscall directly avoids libc `struct sigaction` layout
+# differences (glibc puts `sa_mask` before `int sa_flags`; musl puts `unsigned
+# long sa_flags` at offset 8): the kernel ABI is `[sa_handler:8, sa_flags:8,
+# sa_restorer:8, sa_mask:8]` (`sigsetsize = 8`) on every Linux libc.
 _SA_NOCLDWAIT = 0x2
-_SIGACTION_KNOWN = (sys.platform.startswith("linux") and sys.maxsize > 2 ** 32
-                    and os.uname().machine in ("x86_64", "aarch64"))
+_RT_SIGACTION_NRS = {"x86_64": 13, "aarch64": 134}
+_RT_SIGACTION_NR = (
+    _RT_SIGACTION_NRS.get(os.uname().machine)
+    if sys.platform.startswith("linux") and sys.maxsize > 2 ** 32
+    else None
+)
+_SIGACTION_KNOWN = _RT_SIGACTION_NR is not None
 
 
-def _kernel_sigchld_problem() -> str | None:
-    """How the kernel's SIGCHLD disposition differs from the plain default,
-    or `None` when it does not (or cannot be read).
-
-    `signal.getsignal` only knows what Python installed or found at start-up.
-    C code (an extension module, `ctypes`) can ignore SIGCHLD, handle it, or
-    set `SA_NOCLDWAIT` without Python noticing, and the kernel then discards
-    child exit statuses all the same. `/proc` shows an ignored or handled
-    signal; `sigaction(2)` also shows the flags, where the layout of its
-    result is known.
-    """
-    if not sys.platform.startswith("linux"):
-        return None
-    ignored = caught = False
+def _proc_sigchld() -> tuple[bool, bool] | None:
+    """`(ignored, caught)` for SIGCHLD from `/proc/thread-self/status`, or
+    `None` where that cannot be read."""
     try:
         with open("/proc/thread-self/status", "rb") as handle:
             fields = dict(line.split(b":", 1) for line in handle.read().splitlines() if b":" in line)
         bit = 1 << (signal.SIGCHLD - 1)
-        ignored, caught = bool(int(fields[b"SigIgn"], 16) & bit), bool(int(fields[b"SigCgt"], 16) & bit)
+        return bool(int(fields[b"SigIgn"], 16) & bit), bool(int(fields[b"SigCgt"], 16) & bit)
     except (OSError, KeyError, ValueError):
-        pass
+        return None
+
+
+def _kernel_sigchld() -> tuple[int, int] | None:
+    """`(handler, flags)` of SIGCHLD from `rt_sigaction(2)`, or `None`."""
+    if _RT_SIGACTION_NR is None:
+        return None
+    try:
+        import ctypes
+        syscall = ctypes.CDLL(None, use_errno=True).syscall
+        syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_void_p,
+                            ctypes.c_void_p, ctypes.c_size_t]
+        syscall.restype = ctypes.c_long
+        # Kernel `struct sigaction` is 32 bytes; 64 bytes leaves margin.
+        old = ctypes.create_string_buffer(64)
+        if syscall(_RT_SIGACTION_NR, signal.SIGCHLD, None, old, 8) != 0:
+            return None
+        handler = int.from_bytes(old.raw[0:8], sys.byteorder)
+        flags = int.from_bytes(old.raw[8:16], sys.byteorder)
+        return handler, flags
+    except Exception:  # No `syscall` in this libc, or no usable `ctypes`.
+        return None
+
+
+def _kernel_sigchld_problem() -> str | None:
+    """How the kernel's SIGCHLD disposition differs from the plain default,
+    or `None` when it matches the plain default.
+
+    `signal.getsignal` only knows what Python installed or found at start-up.
+    C code (an extension module, `ctypes`) can ignore SIGCHLD, handle it, or
+    set `SA_NOCLDWAIT` without Python noticing, and the kernel then discards
+    child exit statuses all the same. On Linux, `/proc` and `rt_sigaction(2)`
+    are cross-checked and fail closed (`"unverifiable"`) if either cannot be
+    read or if they disagree.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    masks = _proc_sigchld()
+    if masks is None:
+        return "unverifiable"
+    ignored, caught = masks
     flags = 0
     if _SIGACTION_KNOWN:
-        try:
-            import ctypes
-            sigaction = ctypes.CDLL(None, use_errno=True).sigaction
-            sigaction.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-            sigaction.restype = ctypes.c_int
-            # 152 bytes are written; the rest is slack for an unknown libc.
-            old = ctypes.create_string_buffer(1024)
-            if sigaction(signal.SIGCHLD, None, old) == 0:
-                pointer = ctypes.sizeof(ctypes.c_void_p)
-                handler = int.from_bytes(old.raw[:pointer], sys.byteorder)
-                flags = int.from_bytes(old.raw[pointer + 128:pointer + 132], sys.byteorder)
-                ignored, caught = ignored or handler == 1, caught or handler > 1
-        except Exception:  # No `sigaction` in this libc, or no usable `ctypes`.
-            pass
+        action = _kernel_sigchld()
+        if action is None or (action[0] == 1) != ignored or (action[0] > 1) != caught:
+            return "unverifiable"
+        flags = action[1]
     if ignored:
         return "ignored"
     if caught:
@@ -8866,14 +8892,20 @@ def load_quorum_validator(checkout: Path, covered: dict[str, str] | None):
             if (not stat.S_ISREG(opened.st_mode)
                     or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)):
                 raise Failure(2, "freshness", f"{QUORUM_VALIDATOR} changed while opening")
+            if opened.st_size > TRUSTED_SOURCE_MAX_BYTES:
+                raise Failure(2, "freshness",
+                              f"{QUORUM_VALIDATOR} exceeds {TRUSTED_SOURCE_MAX_BYTES} bytes")
             chunks = []
             offset = 0
             while True:
                 chunk = os.pread(fd, 1 << 20, offset)
                 if not chunk:
                     break
-                chunks.append(chunk)
                 offset += len(chunk)
+                if offset > TRUSTED_SOURCE_MAX_BYTES:
+                    raise Failure(2, "freshness",
+                                  f"{QUORUM_VALIDATOR} exceeds {TRUSTED_SOURCE_MAX_BYTES} bytes")
+                chunks.append(chunk)
             source = b"".join(chunks)
         finally:
             os.close(fd)

@@ -347,6 +347,18 @@ private def notNested : ConstantInfo → Option ConstantInfo
   | .inductInfo v => some (.inductInfo { v with numNested := 0 })
   | _ => none
 
+private def forgedReflexive : ConstantInfo → Option ConstantInfo
+  | .inductInfo v => some (.inductInfo { v with isReflexive := true })
+  | _ => none
+
+private def forgedCtorNumFields : ConstantInfo → Option ConstantInfo
+  | .ctorInfo v => some (.ctorInfo { v with numFields := v.numFields + 1 })
+  | _ => none
+
+private def forgedRecK : ConstantInfo → Option ConstantInfo
+  | .recInfo v => some (.recInfo { v with k := true })
+  | _ => none
+
 /-- An ill-typed proof: `True.intro` proves none of the fixture theorems. -/
 private def forgedProof : ConstantInfo → Option ConstantInfo
   | .thmInfo v => some (.thmInfo { v with value := mkConst ``True.intro })
@@ -670,6 +682,15 @@ private def runSuite : IO Unit := do
     let notRecDir ← forgeInto tmp clean "not_rec" "Ep1Single" `Ep1Tree notRecursive
     let notRecNestedDir ← forgeInto tmp clean "not_rec_nested" "Ep1Nested" `Ep1Rose notRecursive
     let notNestedDir ← forgeInto tmp clean "not_nested" "Ep1Nested" `Ep1Rose notNested
+    let forgedReflDir ← forgeInto tmp clean "forged_refl" "Ep1Single" `Ep1Tree forgedReflexive
+    -- Forge constructor `numFields` and recursor `k` on `Ep1Hygienic` (which
+    -- carries no `noConfusion`/`elim` intrinsic tags), reaching kernel replay.
+    let hygIndName := Lean.addMacroScope `Ep1Hygienic `Ep1HygType 1
+    let forgedCtorFieldsDir ←
+      forgeInto tmp clean "forged_ctor_fields" "Ep1Hygienic" (Name.str hygIndName "node")
+        forgedCtorNumFields
+    let forgedRecKDir ←
+      forgeInto tmp clean "forged_rec_k" "Ep1Hygienic" (Name.str hygIndName "rec") forgedRecK
     let forgedDupDir ← forgeInto tmp clean "forged_dup" "Ep1DupB" `ep1Dup forgedProof
     let otherReservedDir ← forgeInto tmp clean "other_reserved" "Ep1UseB" `ep1F.eq_1 otherProof
     let forgedReservedDir ← forgeInto tmp clean "forged_reserved" "Ep1UseB" `ep1F.eq_1 forgedProof
@@ -723,6 +744,12 @@ private def runSuite : IO Unit := do
       mkScenario "exploit2_not_rec_nested" #[("Ep1Nested", notRecNestedDir)]
         (some ["inductiveMetadataMismatch"]),
       mkScenario "exploit2_not_nested" #[("Ep1Nested", notNestedDir)] (some ["inductiveMetadataMismatch"]),
+      mkScenario "exploit2_forged_reflexive" #[("Ep1Single", forgedReflDir)]
+        (some ["inductiveMetadataMismatch"]),
+      mkScenario "exploit2_forged_ctor_num_fields" #[("Ep1Hygienic", forgedCtorFieldsDir)]
+        (some ["kernelReplayFailed"]),
+      mkScenario "exploit2_forged_rec_k" #[("Ep1Hygienic", forgedRecKDir)]
+        (some ["kernelReplayFailed"]),
       mkScenario "exploit3_valid_duplicate" #[("Ep1DupA", clean), ("Ep1DupB", clean)] none,
       mkScenario "exploit3_forged_duplicate" #[("Ep1DupA", clean), ("Ep1DupB", forgedDupDir)]
         (some ["loadedEnvMismatch"]),
@@ -805,6 +832,9 @@ exploit2_index_as_param_mutual: ok=false clean=true inductiveMetadataMismatch=tr
 exploit2_not_rec_single: ok=false clean=true inductiveMetadataMismatch=true
 exploit2_not_rec_nested: ok=false clean=true inductiveMetadataMismatch=true
 exploit2_not_nested: ok=false clean=true inductiveMetadataMismatch=true
+exploit2_forged_reflexive: ok=false clean=true inductiveMetadataMismatch=true
+exploit2_forged_ctor_num_fields: ok=false clean=true kernelReplayFailed=true
+exploit2_forged_rec_k: ok=false clean=true kernelReplayFailed=true
 exploit3_valid_duplicate: ok=true replay=true
 exploit3_forged_duplicate: ok=false clean=true loadedEnvMismatch=true
 exploit3_forged_duplicate_first: ok=false clean=true kernelReplayFailed=true

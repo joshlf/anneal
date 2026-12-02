@@ -2788,20 +2788,20 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             import ctypes
             libc = ctypes.CDLL(None, use_errno=True)
             libc.signal.argtypes, libc.signal.restype = [ctypes.c_int, ctypes.c_void_p], ctypes.c_void_p
-            libc.sigaction.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-            libc.sigaction.restype = ctypes.c_int
+            libc.syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_void_p,
+                                     ctypes.c_void_p, ctypes.c_size_t]
+            libc.syscall.restype = ctypes.c_long
 
             def c_level_ignore():
                 libc.signal(signal.SIGCHLD, 1)  # `SIG_IGN`
                 return True
 
             def c_level_nocldwait():
-                if not runner._SIGACTION_KNOWN:
+                if runner._RT_SIGACTION_NR is None:
                     return False
-                flags_at = ctypes.sizeof(ctypes.c_void_p) + 128
-                action = ctypes.create_string_buffer(1024)  # Handler 0: `SIG_DFL`.
-                action[flags_at:flags_at + 4] = runner._SA_NOCLDWAIT.to_bytes(4, sys.byteorder)
-                return libc.sigaction(signal.SIGCHLD, action, None) == 0
+                action = ctypes.create_string_buffer(32)  # Handler 0: `SIG_DFL`.
+                action[8:16] = runner._SA_NOCLDWAIT.to_bytes(8, sys.byteorder)
+                return libc.syscall(runner._RT_SIGACTION_NR, signal.SIGCHLD, action, None, 8) == 0
 
             for index, install in enumerate((c_level_ignore, c_level_nocldwait)):
                 try:
@@ -2820,6 +2820,27 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                 finally:
                     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
                 assert runner._kernel_sigchld_problem() is None
+            # Unreadable `/proc` or failing/disagreeing `rt_sigaction` must
+            # fail closed rather than allowing children to run.
+            with patch.object(runner, "_proc_sigchld", lambda: None):
+                assert runner._kernel_sigchld_problem() == "unverifiable"
+                expect_failure(lambda: sig_checker.process("sigchld-unverif-proc", []),
+                               2, "sigchld-unverif-proc", "unverifiable")
+            if runner._SIGACTION_KNOWN:
+                with patch.object(runner, "_kernel_sigchld", lambda: None):
+                    assert runner._kernel_sigchld_problem() == "unverifiable"
+                    expect_failure(lambda: sig_checker.process("sigchld-unverif-rt", []),
+                                   2, "sigchld-unverif-rt", "unverifiable")
+                with patch.object(runner, "_kernel_sigchld", lambda: (1, 0)):
+                    assert runner._kernel_sigchld_problem() == "unverifiable"
+                    expect_failure(lambda: sig_checker.process("sigchld-unverif-disagree", []),
+                                   2, "sigchld-unverif-disagree", "unverifiable")
+            # `load_quorum_validator` bounds reads before SHA-256 verification.
+            with patch.object(runner, "TRUSTED_SOURCE_MAX_BYTES", 64):
+                expect_failure(
+                    lambda: runner.load_quorum_validator(
+                        qroot, {runner.QUORUM_VALIDATOR: "0" * 64}),
+                    2, "freshness", "exceeds 64 bytes")
             # The time limit of a direct child, with no stand-in for the wait
             # loop that enforces it: the child is killed and reaped, and
             # neither entry point takes its silence for success.

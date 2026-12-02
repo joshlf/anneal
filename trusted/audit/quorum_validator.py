@@ -1450,7 +1450,18 @@ def _run_supervised(binary_fd: int, args: list[str], work_dir: str, timeout_sec:
     result = {"errors": [], "exitCode": None, "signal": None, "timedOut": False,
               "killedProcesses": 0, "stdout": "", "stderr": "", "outputTruncated": False}
     token = secrets.token_hex(32)
-    pipes = {name: os.pipe() for name in ("report", "stdout", "stderr", "supervisor")}
+    pipes: dict[str, tuple[int, int]] = {}
+    try:
+        for name in ("report", "stdout", "stderr", "supervisor"):
+            pipes[name] = os.pipe()
+    except OSError as error:
+        for rfd, wfd in pipes.values():
+            with contextlib.suppress(OSError):
+                os.close(rfd)
+            with contextlib.suppress(OSError):
+                os.close(wfd)
+        result["errors"].append(f"checker_supervision_unavailable:{error.strerror or 'pipe'}")
+        return result
     read_fds = {name: pair[0] for name, pair in pipes.items()}
     write_fds = {name: pair[1] for name, pair in pipes.items()}
     # The supervisor gets `timeout_sec` for the checker plus half of the grace
@@ -1670,6 +1681,15 @@ def _empty_directory(fd: int) -> bool:
                     continue
                 child = _open_dir_removable(name, dir_fd=fd)
                 if child is None:
+                    # If `name` was swapped from a directory to a symlink or
+                    # non-directory after `lstat`, unlink it descriptor-relative
+                    # right away without following.
+                    try:
+                        if not stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):
+                            with contextlib.suppress(OSError):
+                                os.unlink(name, dir_fd=fd)
+                    except OSError:
+                        pass
                     continue
                 try:
                     child_st, child_names = os.fstat(child), os.listdir(child)
@@ -1749,33 +1769,40 @@ def _remove_tree(root: str) -> None:
     shutil.rmtree(root, ignore_errors=True)
 
 
-# `SA_NOCLDWAIT`, and whether `struct sigaction` is laid out the way glibc
-# and musl lay it out on 64-bit x86 and Arm Linux: the handler, a 1024-bit
-# mask, the `int` flags, the restorer.
+# `SA_NOCLDWAIT` and Linux `SYS_rt_sigaction` numbers on 64-bit x86 and Arm.
+# Querying the kernel syscall directly avoids libc `struct sigaction` layout
+# differences (glibc puts `sa_mask` before `int sa_flags`; musl puts `unsigned
+# long sa_flags` at offset 8): the kernel ABI is `[sa_handler:8, sa_flags:8,
+# sa_restorer:8, sa_mask:8]` (`sigsetsize = 8`) on every Linux libc.
 _SA_NOCLDWAIT = 0x2
-_SIGACTION_KNOWN = (sys.platform.startswith("linux") and sys.maxsize > 2 ** 32
-                    and os.uname().machine in ("x86_64", "aarch64"))
+_RT_SIGACTION_NRS = {"x86_64": 13, "aarch64": 134}
+_RT_SIGACTION_NR = (
+    _RT_SIGACTION_NRS.get(os.uname().machine)
+    if sys.platform.startswith("linux") and sys.maxsize > 2 ** 32
+    else None
+)
+_SIGACTION_KNOWN = _RT_SIGACTION_NR is not None
 
 
 def _kernel_sigchld() -> tuple[int, int] | None:
-    """`(handler, flags)` of SIGCHLD as `sigaction(2)` reports them (handler
+    """`(handler, flags)` of SIGCHLD as `rt_sigaction(2)` reports them (handler
     0 is `SIG_DFL`, 1 is `SIG_IGN`), or `None` where that cannot be asked."""
-    if not _SIGACTION_KNOWN:
+    if _RT_SIGACTION_NR is None:
         return None
     try:
         import ctypes
-        sigaction = ctypes.CDLL(None, use_errno=True).sigaction
-        sigaction.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-        sigaction.restype = ctypes.c_int
-        # 152 bytes are written; the rest is slack for an unknown libc.
-        old = ctypes.create_string_buffer(1024)
-        if sigaction(signal.SIGCHLD, None, old) != 0:
+        syscall = ctypes.CDLL(None, use_errno=True).syscall
+        syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_void_p,
+                            ctypes.c_void_p, ctypes.c_size_t]
+        syscall.restype = ctypes.c_long
+        # Kernel `struct sigaction` is 32 bytes; 64 bytes leaves margin.
+        old = ctypes.create_string_buffer(64)
+        if syscall(_RT_SIGACTION_NR, signal.SIGCHLD, None, old, 8) != 0:
             return None
-        pointer = ctypes.sizeof(ctypes.c_void_p)
-        handler = int.from_bytes(old.raw[:pointer], sys.byteorder)
-        flags = int.from_bytes(old.raw[pointer + 128:pointer + 132], sys.byteorder)
+        handler = int.from_bytes(old.raw[0:8], sys.byteorder)
+        flags = int.from_bytes(old.raw[8:16], sys.byteorder)
         return handler, flags
-    except Exception:  # No `sigaction` in this libc, or no usable `ctypes`.
+    except Exception:  # No `syscall` in this libc, or no usable `ctypes`.
         return None
 
 
@@ -3483,20 +3510,20 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     libc.signal.argtypes = [ctypes.c_int, ctypes.c_void_p]
     libc.signal.restype = ctypes.c_void_p
-    libc.sigaction.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-    libc.sigaction.restype = ctypes.c_int
+    libc.syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_void_p,
+                             ctypes.c_void_p, ctypes.c_size_t]
+    libc.syscall.restype = ctypes.c_long
 
     def c_level_ignore() -> bool:
         libc.signal(signal.SIGCHLD, 1)  # `SIG_IGN`
         return True
 
     def c_level_nocldwait() -> bool:
-        if not _SIGACTION_KNOWN:
+        if _RT_SIGACTION_NR is None:
             return False
-        flags_at = ctypes.sizeof(ctypes.c_void_p) + 128
-        action = ctypes.create_string_buffer(1024)  # Handler 0: `SIG_DFL`.
-        action[flags_at:flags_at + 4] = _SA_NOCLDWAIT.to_bytes(4, sys.byteorder)
-        return libc.sigaction(signal.SIGCHLD, action, None) == 0
+        action = ctypes.create_string_buffer(32)  # Handler 0: `SIG_DFL`.
+        action[8:16] = _SA_NOCLDWAIT.to_bytes(8, sys.byteorder)
+        return libc.syscall(_RT_SIGACTION_NR, signal.SIGCHLD, action, None, 8) == 0
 
     for label, install, reason in (("ignored", c_level_ignore, "sigchld_ignored"),
                                    ("SA_NOCLDWAIT", c_level_nocldwait, "sigchld_nocldwait")):
@@ -3547,6 +3574,45 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
             and by_name["lean"]["errors"] == ["quorum_aborted_uncontained_checker:ron"],
             "a status the kernel discarded mid-run fails closed without signalling the PID",
             (discarded_signalled, report["checkers"]))
+
+    # Unreadable `/proc` or a failing/disagreeing `rt_sigaction` fails closed.
+    real_proc_sig, real_kern_sig = _proc_sigchld, _kernel_sigchld
+    for label, patch_map in (
+            ("unreadable /proc", {"_proc_sigchld": lambda: None}),
+            ("failing rt_sigaction", {"_kernel_sigchld": lambda: None}),
+            ("disagreeing rt_sigaction", {"_kernel_sigchld": lambda: (1, 0)})):
+        if label != "unreadable /proc" and not _SIGACTION_KNOWN:
+            continue
+        globals().update(**patch_map)
+        try:
+            verdict = _sigchld_problem()
+        finally:
+            globals().update(_proc_sigchld=real_proc_sig, _kernel_sigchld=real_kern_sig)
+        t.check(verdict == "sigchld_unverifiable",
+                f"SIGCHLD guard fails closed on {label}", verdict)
+
+    # Partial `os.pipe()` failure in `_run_supervised` leaks no descriptors.
+    real_os_pipe, pipe_calls = os.pipe, [0]
+
+    def failing_pipe():
+        pipe_calls[0] += 1
+        if pipe_calls[0] == 3:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real_os_pipe()
+
+    pipe_open_before = len(os.listdir("/proc/self/fd"))
+    os.pipe = failing_pipe
+    try:
+        pipe_report = run(roster())
+    finally:
+        os.pipe = real_os_pipe
+    pipe_leaked = len(os.listdir("/proc/self/fd")) - pipe_open_before
+    pipe_by_name = {c["name"]: c for c in pipe_report["checkers"]}
+    t.check(not pipe_report["accepted"] and pipe_leaked == 0
+            and has(pipe_by_name["ron"]["errors"], "checker_supervision_unavailable:")
+            and pipe_by_name["leche"]["accepted"] and pipe_by_name["lean"]["accepted"],
+            "partial os.pipe() failure leaks no descriptors",
+            (pipe_leaked, pipe_report["checkers"]))
 
     # A supervisor that loses its checker's exit status says so. It never
     # reports exit code 0, which is what an accepting checker looks like. Here
@@ -3736,6 +3802,35 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
             and victim_mode == 0o500 and os.path.exists(swap_victim_file),
             "root swapped for a symlink is unlinked without following or path-based fallback",
             (os.path.lexists(swap_root), swap_fallback, oct(victim_mode)))
+
+    # A child directory swapped to a symlink between `lstat` and open inside
+    # `_empty_directory` is unlinked descriptor-relative immediately on pass 1.
+    child_swap_root = os.path.join(scratch, "child-swap-root")
+    child_swap_sub = os.path.join(child_swap_root, "sub")
+    os.makedirs(child_swap_sub)
+    child_swap_passes = [0]
+
+    def swap_child_to_symlink(name, dir_fd=None):
+        if dir_fd is None and name == child_swap_root:
+            child_swap_passes[0] += 1
+        elif dir_fd is not None and name == "sub" and os.path.isdir(child_swap_sub):
+            os.rmdir(child_swap_sub)
+            os.symlink(swap_victim, child_swap_sub)
+        return real_open_rem(name, dir_fd=dir_fd)
+
+    globals().update(_open_dir_removable=swap_child_to_symlink,
+                     _make_removable=lambda p: swap_fallback.append(f"make_removable:{p}"))
+    shutil.rmtree = lambda p, *a, **kw: swap_fallback.append(f"rmtree:{p}")
+    try:
+        _remove_tree(child_swap_root)
+    finally:
+        globals().update(_open_dir_removable=real_open_rem, _make_removable=real_make_rem)
+        shutil.rmtree = real_rmtree
+    victim_mode = stat.S_IMODE(os.lstat(swap_victim).st_mode)
+    t.check(not os.path.lexists(child_swap_root) and child_swap_passes[0] == 1
+            and swap_fallback == [] and victim_mode == 0o500 and os.path.exists(swap_victim_file),
+            "child dir swapped to symlink mid-walk is unlinked on pass 1 without following",
+            (os.path.lexists(child_swap_root), child_swap_passes, swap_fallback, oct(victim_mode)))
     _remove_tree(swap_victim)
 
     # `_kill_by_cwd` skips true zombies and pins each candidate with
