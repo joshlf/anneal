@@ -3286,15 +3286,24 @@ pub mod ok;
             &fx,
             "string_root",
             &outcome,
-            &[(K::AmbientFsSourceOutsideCrateDir, "outside/leak.rs")],
+            &[
+                (K::AmbientFsCrateRootUnresolvable, "<stdin>"),
+                (K::AmbientFsSourceOutsideCrateDir, "outside/leak.rs"),
+            ],
         );
         assert_kinds(
             "string_root",
             guard_report(&outcome),
-            &[K::AmbientFsSourceOutsideCrateDir],
+            &[
+                K::AmbientFsCrateRootUnresolvable,
+                K::AmbientFsSourceOutsideCrateDir,
+            ],
         );
 
-        // Control: the same root without a module file loads no file.
+        // The same root without a module file loads no file at all. It is
+        // refused all the same: the capture records source files, and the
+        // text of this crate is in none. Published, its unit would list no
+        // source for the program it describes.
         let fx = GuardFixture::new("string_root_clean");
         let placeholder = fx.write("crate/placeholder.rs", "");
         let args = fx.capture_args("string_root_clean", &placeholder.to_string_lossy(), &[]);
@@ -3304,8 +3313,17 @@ pub mod ok;
             "pub const fn id(x: u32) -> u32 { x }\npub const ONE: u32 = id(1);\n",
             CtfeGuardConfig::strict(),
         );
-        let report = guard_report(&outcome);
-        assert!(report.is_clean(), "{:#?}", report.violations);
+        assert_refused(
+            &fx,
+            "string_root_clean",
+            &outcome,
+            &[(K::AmbientFsCrateRootUnresolvable, "<stdin>")],
+        );
+        assert_kinds(
+            "string_root_clean",
+            guard_report(&outcome),
+            &[K::AmbientFsCrateRootUnresolvable],
+        );
     }
 
     #[test]

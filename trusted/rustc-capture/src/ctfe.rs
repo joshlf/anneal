@@ -3282,8 +3282,12 @@ pub fn audit_ambient_channels(tcx: TyCtxt<'_>) {
 ///   crate is canonicalized too, which resolves symbolic links, and must
 ///   lie under the canonical crate directory
 ///   (`AmbientFsSourceOutsideCrateDir`).
-/// - `Input::Str` (source read from standard input): there is no crate
-///   directory, so every real file is outside it.
+/// - `Input::Str` (source read from standard input): the crate is refused
+///   (`AmbientFsCrateRootUnresolvable`). The capture records the crate's
+///   source files by path and digest; text that arrived on standard input
+///   is in none of them, so a unit captured from it would name no source
+///   for its root. There is also no crate directory, so every real file
+///   such a crate loads is reported as outside it.
 ///
 /// The files are the session's source map entries that belong to the local
 /// crate; besides modules this includes files read by `include!`,
@@ -3323,6 +3327,12 @@ fn check_source_files(tcx: TyCtxt<'_>, findings: &mut Vec<CtfeViolation>) {
     };
     match &tcx.sess.io.input {
         Input::Str { .. } => {
+            findings.push(CtfeViolation::new(
+                CtfeViolationKind::AmbientFsCrateRootUnresolvable,
+                "<stdin>",
+                "the crate root was not read from a file, so no source file that the capture \
+                 records holds the text of the program",
+            ));
             for file in &local_files {
                 findings.push(match file {
                     Some(path) => outside(
