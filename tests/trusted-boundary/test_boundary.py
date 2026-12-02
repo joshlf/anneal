@@ -67,13 +67,15 @@ def self_test(checkout: Path, lean: Path | None) -> int:
     started, passed, sequence = time.monotonic(), [], 0
     pool_workers = _fixture_pool_workers()
     disposable = []
-    # Natively compiled tool binaries (`inspector-bin/<Tool>-<key>`) are content-addressed by the
-    # staged tool source, `lean` and `leanc`, and each takes a minute or more to build. Group 15
-    # builds both into a cold `--fast` cache; the later groups that need a `--fast` cache for
-    # something else start from those very binaries instead of compiling byte-identical tools
-    # again (a tool whose key differs is still built on the spot). They are parked outside
-    # `suite`, as hard links where the file system allows: they are no fixture evidence and do
-    # not count against its retained-bytes envelope.
+    # Natively compiled tool binaries (`inspector-bin/<Tool>-<key>`) are
+    # content-addressed by the staged tool source, `lean` and `leanc`, and each
+    # takes a minute or more to build. Group 15 builds both into a cold `--fast`
+    # cache; the later groups that need a `--fast` cache for something else
+    # start from those very binaries instead of compiling byte-identical tools
+    # again (a tool whose key differs is still built on the spot). They are
+    # parked outside `suite`, as hard links where the file system allows: they
+    # are no fixture evidence and do not count against its retained-bytes
+    # envelope.
     tool_binaries = Path(tempfile.mkdtemp(prefix="anneal-trusted-tests-tools-"))
 
     def link_or_copy(source, destination):
@@ -111,8 +113,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         for name in ("foundation-lock.json", "lean-toolchain"):
             shutil.copyfile(checkout / "trusted/lean" / name, root / "trusted/lean" / name)
         # `Checker` requires the compiled-environment auditor unconditionally: a fixture without it
-        # fails admission, so every fixture carries the checked-out source (and the quorum
-        # validator that the root manifest pins next to it).
+        # fails admission, so every fixture carries the checked-out source (and
+        # the quorum validator that the root manifest pins next to it).
         for name in ("check_trusted.py", "TrustedBoundary.lean", "OleanEnvAuditor.lean", "quorum_validator.py"):
             shutil.copyfile(checkout / "trusted/audit" / name, root / "trusted/audit" / name)
         (root / "trusted/lean/Trusted.lean").write_text(source if source is not None else header)
@@ -614,8 +616,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                 assert "theorem statement of bad_thm depends on untrusted theory declaration Anneal.UntrustedProp" in str(error)
             else:
                 raise AssertionError("policy violation after downstream edit was accepted in --fast mode")
-        # The cold run above built the tool binaries (where `leanc` works); later `--fast` groups
-        # reuse them.
+        # The cold run above built the tool binaries (where `leanc` works);
+        # later `--fast` groups reuse them.
         harvest_tool_binaries(fast_cache)
         shutil.rmtree(fast_cache, ignore_errors=True)
         done("fast incremental mode (--fast) cold populate, warm hit, and edit invalidation")
@@ -1661,8 +1663,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         expect_failure(lambda: runner.verify_root_manifest(root), 1, "root-manifest",
                        "does not cover required TCB files: trusted/audit/OleanEnvAuditor.lean, "
                        "trusted/audit/quorum_validator.py")
-        # The quorum validator is trusted code too: a manifest that omits it, or lists it while
-        # the file is gone or edited, is rejected.
+        # The quorum validator is trusted code too: a manifest that omits it, or
+        # lists it while the file is gone or edited, is rejected.
         write_manifest(["fixture-input.txt", *tcb[:2]])
         expect_failure(lambda: runner.verify_root_manifest(root), 1, "root-manifest",
                        "does not cover required TCB files: trusted/audit/quorum_validator.py")
@@ -2403,16 +2405,19 @@ def self_test(checkout: Path, lean: Path | None) -> int:
              "B1-1 theorem-major, B1-4/A1-1/A2-5 native-evaluator canaries, B1-5/A1-5/A2-4 provenance & constructive, "
              "A1-3/A1-6, B2-1/A2-1/A2-2/A2-6/A3-1 forged & private-module instances, A4-7)")
 
-        # Group 31: Episode 1 kernel-replay guards of OleanEnvAuditor (forged quotient declarations
-        # and inductive metadata, lean4#16894 unsafe constructors and recursors, unchecked and
-        # circular duplicate theorem copies), the checker quorum (`quorum_validator.py`,
-        # `--quorum-check`), and bounded-DAG downstream compilation (`--downstream-jobs`).
+        # Group 31: kernel-replay guards of OleanEnvAuditor (forged quotient
+        # declarations and inductive metadata, lean4#16894 unsafe constructors
+        # and recursors, unchecked and circular duplicate theorem copies), the
+        # checker quorum (`quorum_validator.py`, `--quorum-check`), and
+        # bounded-DAG downstream compilation (`--downstream-jobs`).
 
-        # 31a. Kernel-replay guards of OleanEnvAuditor, on the checker of Groups 19-30: its
-        # foundation is admitted and its auditor is built, so nothing is set up a second time.
-        # Independent fixture modules compile in parallel waves (committing to `ol2` sequentially),
-        # `OleanForge` writes every forgery in one Lean process, and all 20 audits run concurrently
-        # against isolated shallow copies of `ol2` sharing the already-built native auditor binary.
+        # 31a. Kernel-replay guards of OleanEnvAuditor, on the checker of Groups
+        # 19-30: its foundation is admitted and its auditor is built, so nothing
+        # is set up a second time. Independent fixture modules compile in
+        # parallel waves (committing to `ol2` sequentially), `OleanForge` writes
+        # every forgery in one Lean process, and all 20 audits run concurrently
+        # against isolated shallow copies of `ol2` sharing the already-built
+        # native auditor binary.
         def olean_modules_parallel(ol, specs):
             prepared = []
             base_arts = dict(ol.artifacts)
@@ -2473,15 +2478,17 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                 "inductive Ep1Rose where\n  | node (kids : List Ep1Rose)\n"
                 "def ep1Size : Ep1Tree → Nat\n  | .leaf => 1\n  | .node l r => ep1Size l + ep1Size r\n"
                 "theorem ep1_leaf_size : ep1Size .leaf = 1 := rfl\n"), ["Init"]),
-            # Two modules may prove one theorem (here under an ordinary and under a reserved name):
-            # both proofs are kernel-checked. `finalizeImport` attributes the name to the first
-            # module and serves the proof of the last, so a forged proof in the last one is what
-            # importers see.
+            # Two modules may prove one theorem (here under an ordinary and
+            # under a reserved name): both proofs are kernel-checked.
+            # `finalizeImport` attributes the name to the first module and
+            # serves the proof of the last, so a forged proof in the last one is
+            # what importers see.
             ("OlEp1DupA", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := rfl\n", ["Init"]),
             ("OlEp1DupB", prelude_init + "theorem ep1Dup : (0 : Nat) = 0 := id rfl\n", ["Init"]),
             ("OlEp1Fn", prelude_init + "def ep1F : Nat → Nat | 0 => 0 | n + 1 => n\n", ["Init"]),
-            # Fixtures for circular duplicate proofs. Every statement is `(0 : Nat) = 0`, so each
-            # forged proof below is well typed wherever it is checked: only the cycle is wrong.
+            # Fixtures for circular duplicate proofs. Every statement is
+            # `(0 : Nat) = 0`, so each forged proof below is well typed wherever
+            # it is checked: only the cycle is wrong.
             ("OlEp1CircA", prelude_init + (
                 f"theorem ep1CircT : {ep1_stmt} := rfl\n"
                 f"theorem ep1CircHelper : {ep1_stmt} := ep1CircT\n"), ["Init"]),
@@ -2562,8 +2569,9 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             '  return 0',
             '')))
         forge_jobs, forged_modules = [], {}
-        # `(case, module, operation, declaration, argument)`: `thm-value` proves the theorem by
-        # `True.intro` (ill typed), `thm-const` by the constant named in the argument.
+        # `(case, module, operation, declaration, argument)`: `thm-value` proves
+        # the theorem by `True.intro` (ill typed), `thm-const` by the constant
+        # named in the argument.
         for case, module, op, target, arg in (
                 ("quot", "OlEp1Ind", "quot", "Ep1FakeQuot", ""),
                 ("nat-ctor", "OlEp1Ind", "nat-ctor", "Ep1FakeNatCtor", ""),
@@ -2586,8 +2594,9 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             forge_jobs.append({"op": op, "input": ol2.artifacts[module][0][0], "output": str(forged),
                                "module": module, "target": target, "arg": arg})
             forged_modules[case] = (module, str(forged))
-        # Second pass on `mid-x`: rewrite `ep1TriY := ep1TriX` in the same middle module so both
-        # `ep1TriX` and `ep1TriY` form a cycle shadowed by `OlEp1TriTail` in the loaded environment.
+        # Second pass on `mid-x`: rewrite `ep1TriY := ep1TriX` in the same
+        # middle module so both `ep1TriX` and `ep1TriY` form a cycle shadowed by
+        # `OlEp1TriTail` in the loaded environment.
         mid_cycle = ol2.stage / "olean-forged" / "mid-cycle" / "OlEp1TriMid.olean"
         mid_cycle.parent.mkdir(parents=True)
         forge_jobs.append({"op": "thm-const", "input": forged_modules["mid-x"][1], "output": str(mid_cycle),
@@ -2599,36 +2608,44 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         assert f"forged {len(forge_jobs)} modules" in forge_log, forge_log
         assert all(Path(path).is_file() for _module, path in forged_modules.values()), forged_modules
 
-        # Ensure the per-process compiled OleanEnvAuditor binary is resolved once before fanning out.
+        # Ensure the per-process compiled OleanEnvAuditor binary is resolved
+        # once before fanning out.
         ol2._get_compiled_olean_auditor()
         ep1_audits = [
-            # Clean honest controls (inductive/mutual/nested, ordinary duplicate, reserved duplicate).
+            # Clean honest controls (inductive/mutual/nested, ordinary
+            # duplicate, reserved duplicate).
             ("clean-ind", [], ["OlEp1Ind"], None,
              lambda res: res["replay"] is True and res["replayedDeclarations"] > 20),
             ("clean-dup", [], ["OlEp1DupA", "OlEp1DupB"], None, lambda res: res["replay"] is True),
             ("clean-reserved", [], ["OlEp1Fn", "OlEp1UseA", "OlEp1UseB"], None, lambda res: res["replay"] is True),
-            # A quotient declaration of any name and type is replayed as the argument-less `quotDecl`.
+            # A quotient declaration of any name and type is replayed as the
+            # argument-less `quotDecl`.
             ("quot", ["quot"], ["OlEp1Ind"], ("[forgedQuotDeclaration] Ep1FakeQuot",), None),
-            # Forged constructors or recursors whose parent inductive is in the toolchain (`Init`)
-            # must be rejected cleanly before replay without panicking.
+            # Forged constructors or recursors whose parent inductive is in the
+            # toolchain (`Init`) must be rejected cleanly before replay without
+            # panicking.
             ("nat-ctor", ["nat-ctor"], ["OlEp1Ind"], ("[inductiveMetadataMismatch] Ep1FakeNatCtor",), None),
             ("nat-rec", ["nat-rec"], ["OlEp1Ind"], ("[inductiveMetadataMismatch] Ep1FakeNatRec",), None),
-            # lean4#16894: the replay skips an unsafe constructor or recursor of a safe inductive type.
+            # lean4#16894: the replay skips an unsafe constructor or recursor of
+            # a safe inductive type.
             ("unsafe-ctor", ["unsafe-ctor"], ["OlEp1Ind"],
              ("[unsafeCtorOrRec] Ep1Tree.leaf", "[unsafeDeclaration] Ep1Tree.leaf"), None),
             ("unsafe-rec", ["unsafe-rec"], ["OlEp1Ind"], ("[unsafeCtorOrRec] Ep1Rose.rec_1",), None),
-            # The replay never compares a stored `InductiveVal` with the one the kernel regenerates.
+            # The replay never compares a stored `InductiveVal` with the one the
+            # kernel regenerates.
             ("ind-params", ["ind-params"], ["OlEp1Ind"], ("[inductiveMetadataMismatch] Ep1QB",), None),
             ("ind-isrec", ["ind-isrec"], ["OlEp1Ind"], ("[inductiveMetadataMismatch] Ep1Tree",), None),
             ("ind-nested", ["ind-nested"], ["OlEp1Ind"], ("[inductiveMetadataMismatch] Ep1Rose",), None),
             ("def-all", ["def-all"], ["OlEp1Ind"], ("[declarationAllMismatch] ep1Size",), None),
-            # The forged proof is the served copy (last module) or the replayed copy (first module).
+            # The forged proof is the served copy (last module) or the replayed
+            # copy (first module).
             ("dup-last", ["dup"], ["OlEp1DupA", "OlEp1DupB"], ("[loadedEnvMismatch] ep1Dup",), None),
             ("dup-first", ["dup"], ["OlEp1DupB", "OlEp1DupA"], ("[kernelReplayFailed]",), None),
             ("dup-reserved", ["dup-reserved"], ["OlEp1Fn", "OlEp1UseA", "OlEp1UseB"],
              ("[loadedEnvMismatch] ep1F.eq_1",), None),
-            # Circular duplicate proofs: 2-hop, base-dependent, 3-module served cycle, and shadowed
-            # middle-module cycle (caught via `extraDeclEdges`); one forged proof alone stays accepted.
+            # Circular duplicate proofs: 2-hop, base-dependent, 3-module served
+            # cycle, and shadowed middle-module cycle (caught via
+            # `extraDeclEdges`); one forged proof alone stays accepted.
             ("circ-t", ["circ-t"], ["OlEp1CircA", "OlEp1CircB"], ("[loadedEnvMismatch] ep1CircT",), None),
             ("circ-base", ["circ-base"], ["OlEp1CircC", "OlEp1CircD"], ("[loadedEnvMismatch] ep1CircBase",), None),
             ("tri-cycle", ["tri-x", "tri-y"], ["OlEp1TriA", "OlEp1TriB", "OlEp1TriC"],
@@ -2670,8 +2687,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         done("OleanEnvAuditor replay guards: forged quotient, inductive metadata, lean4#16894 unsafe "
              "constructor/recursor, mutual all, and unchecked or circular duplicate theorem copies")
 
-        # 31b. The validator's own fixtures, then the `--quorum-check` command line on a fixture
-        # checkout whose root manifest pins the validator.
+        # 31b. The validator's own fixtures, then the `--quorum-check` command
+        # line on a fixture checkout whose root manifest pins the validator.
         quorum_selftest = subprocess.run(
             [sys.executable, "-B", str(checkout / "trusted/audit/quorum_validator.py"), "--self-test"],
             capture_output=True, text=True, timeout=900, check=False)
@@ -2732,9 +2749,10 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         code, report, stderr = quorum_cli("good", exports["good"])
         if sys.platform.startswith("linux"):
             assert code == 0 and report["accepted"] is True and report["checkersRun"] == 3, (code, report, stderr)
-            # An ignored SIGCHLD is inherited across `exec`; the kernel then discards every exit
-            # status and `subprocess` would read a rejecting checker (or a failing Lean) as exit
-            # code 0. `check_trusted.py` restores the default disposition before it runs a child.
+            # An ignored SIGCHLD is inherited across `exec`; the kernel then
+            # discards every exit status and `subprocess` would read a rejecting
+            # checker (or a failing Lean) as exit code 0. `check_trusted.py`
+            # restores the default disposition before it runs a child.
             rejecting_path = qdir / "rejecting-con-leche"
             rejecting_path.write_text("#!/bin/sh\n# stand-in rejecting con-leche\nexit 1\n")
             rejecting_path.chmod(0o700)
@@ -2749,9 +2767,10 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             assert code == 1 and report["accepted"] is False and verdicts == {
                 "con-ron": (True, 0, True), "con-leche": (True, 1, False),
                 "leanchecker-paranoid": (True, 0, True)}, (code, report, stderr)
-            # In-process callers of `check_trusted.Checker` (not via `main()`) must also refuse to
-            # run children under `SIG_IGN` / non-default `SIGCHLD` or `ECHILD` instead of reading
-            # a failing Lean or rejecting auditor as exit code 0.
+            # In-process callers of `check_trusted.Checker` (not via `main()`)
+            # must also refuse to run children under `SIG_IGN` / non-default
+            # `SIGCHLD` or `ECHILD` instead of reading a failing Lean or
+            # rejecting auditor as exit code 0.
             sig_checker = runner.Checker(qroot, rejecting_path, temp_parent=suite)
             disposable.append(sig_checker.stage)
             for handler in (signal.SIG_IGN, lambda _s, _f: None):
@@ -2865,7 +2884,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                     continue
                 raise AssertionError(f"timed-out child {pid} was not killed and reaped")
         else:
-            # No `/proc` and `prctl`: checkers cannot be contained, so the quorum accepts nothing.
+            # No `/proc` and `prctl`: checkers cannot be contained, so the
+            # quorum accepts nothing.
             assert code == 1 and report["accepted"] is False, (code, report, stderr)
         for label, needle in (("lone-surrogate", "lone_high_surrogate_escape"),
                               ("bad-all", "decl_all_missing_self"), ("duplicate-key", "duplicate_key")):
@@ -2881,7 +2901,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             "checker_binary_rejected:leanchecker-paranoid:symlink_component"], (code, report, stderr)
         code, report, stderr = quorum_cli("unknown-field", exports["good"], shell=True)
         assert code == 2 and report is None and "quorum-check" in stderr, (code, report, stderr)
-        # Request-path hygiene: symlink, FIFO (non-blocking), directory, and duplicate JSON keys fail closed.
+        # Request-path hygiene: symlink, FIFO (non-blocking), directory, and
+        # duplicate JSON keys fail closed.
         req_good = qdir / "good.request.json"
         req_link, req_fifo, req_dup = qdir / "req-link.json", qdir / "req-fifo.json", qdir / "req-dup.json"
         req_link.symlink_to(req_good)
@@ -2895,7 +2916,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             assert bad_res.returncode == 2 and not bad_res.stdout.strip() and "quorum-check" in bad_res.stderr, (
                 bad_req, bad_res.returncode, bad_res.stdout, bad_res.stderr)
             assert time.monotonic() - req_start < 5, (bad_req, time.monotonic() - req_start)
-        # The validator itself is pinned: an edited or unpinned copy is never loaded.
+        # The validator itself is pinned: an edited or unpinned copy is never
+        # loaded.
         validator_copy = qroot / "trusted/audit/quorum_validator.py"
         pinned_validator = validator_copy.read_bytes()
         qsnap = qdir / "base-snap"
@@ -2907,7 +2929,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         validator_copy.write_bytes(pinned_validator + b"\n# edited after pinning\n")
         code, report, stderr = quorum_cli("drifted-validator", exports["good"])
         assert code == 1 and report is None and "root-manifest" in stderr, (code, report, stderr)
-        # Even if the manifest is refreshed, `--base-snapshot` catches unauthorized drift in quorum_validator.py.
+        # Even if the manifest is refreshed, `--base-snapshot` catches
+        # unauthorized drift in quorum_validator.py.
         qmanifest.write_text("".join(
             f"{runner.digest(qroot / p)}  {p}\n"
             for p in ("trusted/audit/check_trusted.py", "trusted/audit/OleanEnvAuditor.lean",
@@ -2923,7 +2946,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             f"{runner.digest(qroot / p)}  {p}\n"
             for p in ("trusted/audit/check_trusted.py", "trusted/audit/OleanEnvAuditor.lean",
                       "trusted/audit/quorum_validator.py")))
-        # Post-run freshness: a checker that mutates a checkout TCB file during `--quorum-check` fails closed.
+        # Post-run freshness: a checker that mutates a checkout TCB file during
+        # `--quorum-check` fails closed.
         if sys.platform.startswith("linux"):
             tamper_path = qdir / "tamper-ron"
             tamper_path.write_text(
@@ -2943,8 +2967,9 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         shutil.rmtree(qdir)
         done("quorum_validator self-test, --quorum-check command line, and manifest pinning of the validator")
 
-        # 31c. The downstream scheduler alone, driven by a stand-in compiler (no Lean): dependency
-        # order, the `--downstream-jobs` bound, import cycles, and failure handling.
+        # 31c. The downstream scheduler alone, driven by a stand-in compiler (no
+        # Lean): dependency order, the `--downstream-jobs` bound, import cycles,
+        # and failure handling.
         assert runner.resolve_downstream_jobs(None, True) == 2 and runner.resolve_downstream_jobs(None, False) == 1
         for bad_jobs in (0, runner.MAX_DOWNSTREAM_JOBS + 1, True, "2", 2.0):
             stages_before = set(suite.glob("anneal-trusted-*"))
@@ -2952,8 +2977,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                            2, "admission", "downstream jobs")
             assert set(suite.glob("anneal-trusted-*")) == stages_before, bad_jobs
         stand_in_lean = (suite / "stand-in-lean").resolve()
-        # Records `start`/`end` per module, requires every import to be in the setup it was given,
-        # and fails on a source that contains FAIL.
+        # Records `start`/`end` per module, requires every import to be in the
+        # setup it was given, and fails on a source that contains FAIL.
         stand_in_lean.write_text(
             "#!/bin/sh\n"
             'out=""; setup=""; src=""\n'
@@ -3003,7 +3028,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             events = [line.split() for line in trace.read_text().splitlines()] if trace.exists() else []
             return c, failure, events
 
-        # A diamond (A; B, C; D), a chain (G, H, I, J) and a leaf (E): the chain is the critical path.
+        # A diamond (A; B, C; D), a chain (G, H, I, J) and a leaf (E): the chain
+        # is the critical path.
         dag = {"A": ([], "a\n"), "E": ([], "e\n"), "B": (["A"], "b\n"), "C": (["A"], "c\n"),
                "D": (["B", "C"], "d\n"), "G": ([], "g\n"), "H": (["G"], "h\n"), "I": (["H"], "i\n"),
                "J": (["I"], "j\n")}
@@ -3023,8 +3049,9 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         assert "Lean exited 1" in str(failure), str(failure)
         started_mods = [module for kind, module in events if kind == "start"]
         ended_mods = [module for kind, module in events if kind == "end"]
-        # Nothing that needs C ever starts, every child that started was awaited, and neither the
-        # failed module nor anything finishing after it is committed.
+        # Nothing that needs C ever starts, every child that started was
+        # awaited, and neither the failed module nor anything finishing after it
+        # is committed.
         assert "D" not in started_mods and sorted(started_mods) == sorted(ended_mods), events
         assert "C" not in c.artifacts and "D" not in c.artifacts and "C" not in c.graph, sorted(c.artifacts)
         c, failure, events = scheduled({"A": (["B"], "a\n"), "B": (["A"], "b\n"), "C": ([], "c\n")}, 2)
@@ -3036,8 +3063,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         expect_failure(
             lambda: dup_checker._compile_downstream_dag(dup_targets, {"A": []}, {}, {}, ["-j1"], 2),
             1, "preflight", "duplicate downstream target")
-        # The same list (or two modules sharing a source path) is refused whatever
-        # `--downstream-jobs` is, before anything is staged.
+        # The same list (or two modules sharing a source path) is refused
+        # whatever `--downstream-jobs` is, before anything is staged.
         dup_path_targets = [("A", "A.lean", [], "theory"), ("B", "A.lean", [], "theory")]
         for dup_jobs in (1, 2):
             dup_checker.downstream_jobs = dup_jobs
@@ -3049,16 +3076,18 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         stand_in_lean.unlink()
         done("downstream DAG scheduler: critical-path order, job bound, cycles, and failure draining")
 
-        # 31d. Real downstream compilation: `--downstream-jobs 2` yields the artifacts and the report
-        # of `--downstream-jobs 1`, a warm cache compiles nothing, and a failing module fails cleanly.
+        # 31d. Real downstream compilation: `--downstream-jobs 2` yields the
+        # artifacts and the report of `--downstream-jobs 1`, a warm cache
+        # compiles nothing, and a failing module fails cleanly.
         root, targets = setup_downstream_fixture(
             "prelude\nimport Anneal\ntheorem valid_claim : TrustedClaim := Anneal.witness\n",
             test_a_source="prelude\nimport Anneal\ntheorem test_a : TrustedClaim := Anneal.witness\n",
             test_b_source="prelude\nimport Anneal\nimport TestA\ntheorem test_b : TrustedClaim := test_a\n",
         )
         dag_cache = suite / "dag-cache"
-        # What is under test is the module and inspection caches, which start out empty. The tool
-        # binaries are Group 15's: rebuilding them here is two more minutes of `leanc`.
+        # What is under test is the module and inspection caches, which start
+        # out empty. The tool binaries are Group 15's: rebuilding them here is
+        # two more minutes of `leanc`.
         seed_tool_binaries(dag_cache)
         with patch.object(runner, "DOWNSTREAM_TARGETS", targets):
             def downstream_run(*, track=True, **options):
@@ -3075,9 +3104,10 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                 (status,) = checker.stage.glob(f"*-compile-{module}.status.json")
                 return json.loads(status.read_text())["argv"]
 
-            # On multi-core hosts, overlap the read-only non-`--fast` `plain` run (own stage, no
-            # cache) with the `dag_cache` sequence (`serial` -> `parallel` -> `warm`) and join it
-            # strictly before mutating `root/tests/TestB.lean`.
+            # On multi-core hosts, overlap the read-only non-`--fast` `plain`
+            # run (own stage, no cache) with the `dag_cache` sequence (`serial`
+            # -> `parallel` -> `warm`) and join it strictly before mutating
+            # `root/tests/TestB.lean`.
             plain_stages: list[Path] = []
 
             def run_plain():
@@ -3095,8 +3125,9 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                 parallel, parallel_report, parallel_digests = downstream_run(
                     fast=True, cache_dir=dag_cache, downstream_jobs=2)
                 assert serial_report["downstream"]["replay"] is True and len(serial_digests) >= len(targets)
-                # Identical `.olean` bytes; the audits of the second run are then served from the
-                # inspection cache, so the reports are identical down to their timings.
+                # Identical `.olean` bytes; the audits of the second run are
+                # then served from the inspection cache, so the reports are
+                # identical down to their timings.
                 assert parallel_digests == serial_digests, (serial_digests, parallel_digests)
                 assert parallel_report == serial_report
                 for module, _, _, _ in targets:
@@ -3120,7 +3151,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                     plain_result = run_plain()
             finally:
                 disposable.extend(plain_stages)
-            # Without `--fast`: freshness checks and setup inspections interleave with the workers.
+            # Without `--fast`: freshness checks and setup inspections
+            # interleave with the workers.
             plain, plain_report, plain_digests = plain_result
             assert plain_report["downstream"]["replay"] is True and plain_digests == serial_digests
             assert {"-j1", "-M2048"} <= set(compile_argv(plain, "TestB")), compile_argv(plain, "TestB")

@@ -101,10 +101,12 @@ inductive Ep1Vec (α : Type) : Nat → Type where
   | cons : α → Ep1Vec α n → Ep1Vec α (n + 1)
 "
 
-/-- Builds `Ep1Hygienic.olean` through the real Lean kernel (`addDeclCore`) with a genuine
-macro-scoped hygienic nested inductive (`Lean.addMacroScope `Ep1Hygienic `Ep1HygType 1`), so
-`indName ++ `rec != Name.str indName "rec"` and `indName ++ `rec_1 != Name.str indName "rec_1"`,
-without emitting a `Lean.Syntax`-referencing macro expander into the audited module. -/
+/-- Builds `Ep1Hygienic.olean` through the real Lean kernel (`addDeclCore`) with
+a genuine macro-scoped hygienic nested inductive
+(``Lean.addMacroScope `Ep1Hygienic `Ep1HygType 1``), so
+``indName ++ `rec != Name.str indName "rec"`` and
+``indName ++ `rec_1 != Name.str indName "rec_1"``, without emitting a
+`Lean.Syntax`-referencing macro expander into the audited module. -/
 private def buildHygienicModule (leanBin sysroot : String) (tmp clean : System.FilePath) : IO Unit := do
   IO.FS.createDirAll clean
   let script := tmp / "BuildEp1Hygienic.lean"
@@ -165,10 +167,12 @@ inductive Ep1LetRec : Type where
   | step (x : let T := Ep1LetRec; T) : Ep1LetRec
 "
 
-/-- Mixed `.defnInfo` / `.thmInfo` mutual block (`def` + `Prop`-valued `instance` sharing `all`).
-Both declarations are marked `noncomputable` so Lean skips `addAndCompilePartialRec` (which only
-checks `!kind.isTheorem && !isNoncomputable`, not `isProp`, and would otherwise emit an
-`_unsafe_rec` companion whose parent `ep1MutInst` is a `.thmInfo` rather than a `.defnInfo`). -/
+/-- Mixed `.defnInfo` / `.thmInfo` mutual block (`def` + `Prop`-valued
+`instance` sharing `all`). Both declarations are marked `noncomputable` so Lean
+skips `addAndCompilePartialRec` (which only checks
+`!kind.isTheorem && !isNoncomputable`, not `isProp`, and would otherwise emit an
+`_unsafe_rec` companion whose parent `ep1MutInst` is a `.thmInfo` rather than a
+`.defnInfo`). -/
 private def mutualDefInstSrc : String := "prelude
 import Init
 class Ep1P (n : Nat) : Prop where
@@ -186,8 +190,9 @@ noncomputable instance ep1MutInst (n : Nat) : Ep1P n :=
 end
 "
 
-/-- Verifies that `Ep1MutualDefInst.olean` genuinely carries a mixed `.defnInfo`/`.thmInfo` mutual
-`all` block with no `_unsafe_rec` companions (so `clean_mutual_def_inst` is not vacuous). -/
+/-- Verifies that `Ep1MutualDefInst.olean` genuinely carries a mixed
+`.defnInfo`/`.thmInfo` mutual `all` block with no `_unsafe_rec` companions (so
+`clean_mutual_def_inst` is not vacuous). -/
 private def assertMixedMutualBlock (path : System.FilePath) : IO Unit := do
   let (data, _) ← readModuleData path
   let mut defAll? : Option (List Name) := none
@@ -304,7 +309,8 @@ import Init
 def ep1QuotCarrier : Nat := 0
 "
 
-/-- Compiled honestly against the forged `Ep1QuotBase`: the compiler's kernel trusts imports. -/
+/-- Compiled honestly against the forged `Ep1QuotBase`: the compiler's kernel
+trusts imports. -/
 private def quotUserSrc : String := "prelude
 import Init
 import Ep1QuotBase
@@ -321,7 +327,8 @@ private def unsafeRecursor : ConstantInfo → Option ConstantInfo
   | .recInfo v => some (.recInfo { v with isUnsafe := true })
   | _ => none
 
-/-- A `partial` definition under the recursor's name and type: the replay skips it as well. -/
+/-- A `partial` definition under the recursor's name and type: the replay skips
+it as well. -/
 private def partialRecursor : ConstantInfo → Option ConstantInfo
   | .recInfo v => some (.defnInfo {
       name := v.name
@@ -393,7 +400,8 @@ private def fakeNatCtor : ConstantInfo :=
     numFields := 0
     isUnsafe := false }
 
-/-- Forged recursor claiming a toolchain inductive (`Nat`) as its inductive block. -/
+/-- Forged recursor claiming a toolchain inductive (`Nat`) as its inductive
+block. -/
 private def fakeNatRec : ConstantInfo :=
   .recInfo {
     name := `Ep1FakeNatRec
@@ -408,13 +416,14 @@ private def fakeNatRec : ConstantInfo :=
     k := false
     isUnsafe := false }
 
-/-- Forges a theorem's proof body to refer to `helperName` (used for 2-hop circularity tests). -/
+/-- Forges a theorem's proof body to refer to `helperName` (used for 2-hop
+circularity tests). -/
 private def proofToConst (helperName : Name) : ConstantInfo → Option ConstantInfo
   | .thmInfo v => some (.thmInfo { v with value := mkConst helperName })
   | _ => none
 
-/-- Forged duplicate of `ep1LocT : False` proving it via `ep1LocHelper` to create a 2-hop cycle
-that hides `ep1LocalAx` from `env.find? ep1LocT`. -/
+/-- Forged duplicate of `ep1LocT : False` proving it via `ep1LocHelper` to
+create a 2-hop cycle that hides `ep1LocalAx` from `env.find? ep1LocT`. -/
 private def forgedLocT : ConstantInfo :=
   .thmInfo {
     name := `ep1LocT
@@ -423,8 +432,9 @@ private def forgedLocT : ConstantInfo :=
     value := mkConst `ep1LocHelper
     all := [`ep1LocT] }
 
-/-- Forged `.thmInfo` matching `Init.Core.propext`'s exact statement, so `finalizeImport`'s
-`subsumesInfo` lets it replace the toolchain axiom in the loaded environment. -/
+/-- Forged `.thmInfo` matching `Init.Core.propext`'s exact statement, so
+`finalizeImport`'s `subsumesInfo` lets it replace the toolchain axiom in the
+loaded environment. -/
 private def forgedPropext : ConstantInfo :=
   let prop := mkSort Level.zero
   let ty :=
@@ -439,8 +449,9 @@ private def forgedPropext : ConstantInfo :=
     value := mkConst ``True.intro
     all := [``propext] }
 
-/-- Writes a copy of the compiled module `src` in which `forge` rewrote the declaration `target`
-and `extra` was appended. The copy goes through `Lean.saveModuleData`, never through a kernel. -/
+/-- Writes a copy of the compiled module `src` in which `forge` rewrote the
+declaration `target` and `extra` was appended. The copy goes through
+`Lean.saveModuleData`, never through a kernel. -/
 private def forgeModule (src dst : System.FilePath) (moduleName : String) (target : Name)
     (forge : ConstantInfo → Option ConstantInfo) (extra : Array ConstantInfo) : IO Unit := do
   let (data, _) ← readModuleData src
@@ -460,8 +471,8 @@ private def forgeModule (src dst : System.FilePath) (moduleName : String) (targe
   if let some dir := dst.parent then IO.FS.createDirAll dir
   saveModuleData dst moduleName.toName forged
 
-/-- Forges `<clean>/<moduleName>.olean` into its own directory `<tmp>/forged/<label>/`, which is
-returned. -/
+/-- Forges `<clean>/<moduleName>.olean` into its own directory
+`<tmp>/forged/<label>/`, which is returned. -/
 private def forgeInto (tmp clean : System.FilePath) (label moduleName : String) (target : Name)
     (forge : ConstantInfo → Option ConstantInfo) (extra : Array ConstantInfo := #[]) :
     IO System.FilePath := do
@@ -476,7 +487,8 @@ private structure Harness where
   leanBin : String
   sysroot : String
   tmp : System.FilePath
-  /-- The file handed to `lean --run`: a one-line importer of the compiled auditor. -/
+  /-- The file handed to `lean --run`: a one-line importer of the compiled
+  auditor. -/
   entry : String
   leanPath : String
 
@@ -514,8 +526,9 @@ private def compileModule (leanBin : String) (dir : System.FilePath) (moduleName
   if out.exitCode != 0 then
     throw <| IO.userError s!"fixture module {moduleName} failed to compile:\n{out.stdout}\n{out.stderr}"
 
-/-- One audit in one fresh process (the auditor is one-shot by design, lean4#16911).
-`modules` are `(module, directory of its artifacts)` in root order. -/
+/-- One audit in one fresh process (the auditor is one-shot by design,
+lean4#16911). `modules` are `(module, directory of its artifacts)` in root
+order. -/
 private def runAudit (h : Harness) (label : String) (modules : Array (String × System.FilePath))
     (localAxiomModules : Array String := #[]) : IO Outcome := do
   let requestPath := h.tmp / s!"{label}.request.json"
@@ -561,7 +574,8 @@ private def excerpt (o : Outcome) : String :=
 private def acceptLine (label : String) (o : Outcome) : String :=
   s!"{label}: ok={o.ok} replay={o.replay}" ++ (if o.ok && o.replay then "" else excerpt o)
 
-/-- A rejection must be a policy verdict (exit 1, no panic) that reports every tag in `tags`. -/
+/-- A rejection must be a policy verdict (exit 1, no panic) that reports every
+tag in `tags`. -/
 private def rejectLine (label : String) (tags : List String) (o : Outcome) : String :=
   let clean := o.exitCode == 1 && o.policy && !o.panicked
   let reported (tag : String) : Bool := hasSub o.message (tag ++ "=")
@@ -573,7 +587,8 @@ private def rejectLine (label : String) (tags : List String) (o : Outcome) : Str
 private structure Scenario where
   label : String
   modules : Array (String × System.FilePath)
-  /-- `none`: must be accepted with a replay; `some tags`: must be rejected with these tags. -/
+  /-- `none`: must be accepted with a replay; `some tags`: must be rejected with
+  these tags. -/
   rejectTags : Option (List String)
   localAxiomModules : Array String := #[]
 
@@ -587,7 +602,8 @@ private def Scenario.run (h : Harness) (s : Scenario) : IO String := do
     | none => acceptLine s.label o
     | some tags => rejectLine s.label tags o
 
-/-- Runs `jobs` at most `width` at a time, each on its own thread; results keep their order. -/
+/-- Runs `jobs` at most `width` at a time, each on its own thread; results keep
+their order. -/
 private def inParallel {α : Type} (width : Nat) (jobs : Array (IO α)) : IO (Array α) := do
   let mut results : Array α := #[]
   for batch in [0:(jobs.size + width - 1) / width] do
@@ -598,7 +614,8 @@ private def inParallel {α : Type} (width : Nat) (jobs : Array (IO α)) : IO (Ar
       results := results.push (← IO.ofExcept task.get)
   return results
 
-/-- Resident set size of this process in KiB (`0` where `/proc` is unavailable). -/
+/-- Resident set size of this process in KiB (`0` where `/proc` is
+unavailable). -/
 private def residentKiB : IO Nat := do
   let text ← try IO.FS.readFile "/proc/self/status" catch _ => pure ""
   match (text.splitOn "\n").filter (·.startsWith "VmRSS:") with
@@ -619,8 +636,9 @@ private def runSuite : IO Unit := do
       throw <| IO.userError s!"lean --print-prefix failed: {prefixOut.stderr}"
     let sysroot ← IO.FS.realPath prefixOut.stdout.trimAscii.toString
 
-    -- The production auditor, compiled once; `AuditEntry.lean` only imports it, so that
-    -- `lean --run` executes the auditor's own `main` without elaborating it again.
+    -- The production auditor, compiled once; `AuditEntry.lean` only imports it,
+    -- so that `lean --run` executes the auditor's own `main` without
+    -- elaborating it again.
     let auditorDir := tmp / "auditor"
     IO.FS.createDirAll auditorDir
     let build ← IO.Process.output {
@@ -632,8 +650,9 @@ private def runSuite : IO Unit := do
     IO.println "auditor_build: ok=true"
     let entry := auditorDir / "AuditEntry.lean"
     IO.FS.writeFile entry "import OleanEnvAuditor\n"
-    -- An empty request makes the auditor write a policy verdict at once. Should `--run` not
-    -- reach the imported `main`, every audit falls back to running the source file itself.
+    -- An empty request makes the auditor write a policy verdict at once. Should
+    -- `--run` not reach the imported `main`, every audit falls back to running
+    -- the source file itself.
     let probeRequest := tmp / "probe.request.json"
     let probeResult := tmp / "probe.result.json"
     IO.FS.writeFile probeRequest "{}"
@@ -786,8 +805,9 @@ private def runSuite : IO Unit := do
     for line in ← inParallel 3 (scenarios.map (Scenario.run h)) do
       IO.println line
 
-    -- lean4#16911: imports that fail leave their mapped regions behind in the process that
-    -- attempted them. That process is the auditor's, and it is gone; this one does not grow.
+    -- lean4#16911: imports that fail leave their mapped regions behind in the
+    -- process that attempted them. That process is the auditor's, and it is
+    -- gone; this one does not grow.
     let corrupt := tmp / "corrupt"
     IO.FS.createDirAll corrupt
     IO.FS.writeFile (corrupt / "Ep1Corrupt.olean") "not an olean\n"
@@ -801,7 +821,8 @@ private def runSuite : IO Unit := do
     let flat := decide (rssAfter < rssBefore + 262144)
     IO.println s!"lean4_16911_subprocess_isolation: failed_imports={failed} parent_rss_flat={flat}"
 
-    -- The quorum validator's own fixtures (NDJSON rules, stand-in checker quorum, classifier).
+    -- The quorum validator's own fixtures (NDJSON rules, stand-in checker
+    -- quorum, classifier).
     let quorum ← IO.Process.output {
       cmd := "python3", args := #["-B", "trusted/audit/quorum_validator.py", "--self-test"] }
     let quorumPass := hasSub quorum.stdout "PASS: quorum_validator self-test"
@@ -811,6 +832,9 @@ private def runSuite : IO Unit := do
   let leftover ← scratch.pathExists
   IO.println s!"tmp_clean={!leftover}"
 
+-- `#guard_msgs` reads a newline as a space on both sides (its default
+-- `whitespace := normalized`), so a scenario whose line is longer than 80
+-- columns continues on the next line below. Every scenario is still compared.
 /--
 info: auditor_build: ok=true
 clean_single: ok=true replay=true
@@ -822,13 +846,18 @@ clean_hygienic: ok=true replay=true
 clean_let_and_reducible_ind: ok=true replay=true
 clean_mutual_def_inst: ok=true replay=true
 clean_wf_companion: ok=true replay=true
-lean4_16894_unsafe_ctor_single: ok=false clean=true unsafeCtorOrRec=true unsafeDeclaration=true
-lean4_16894_unsafe_rec_mutual: ok=false clean=true unsafeCtorOrRec=true unsafeDeclaration=true
-lean4_16894_unsafe_aux_rec_nested: ok=false clean=true unsafeCtorOrRec=true unsafeDeclaration=true
-lean4_16894_partial_rec_mutual_nested: ok=false clean=true partialOrUnsafeRecDependency=true inductiveMetadataMismatch=true
+lean4_16894_unsafe_ctor_single: ok=false clean=true unsafeCtorOrRec=true
+unsafeDeclaration=true
+lean4_16894_unsafe_rec_mutual: ok=false clean=true unsafeCtorOrRec=true
+unsafeDeclaration=true
+lean4_16894_unsafe_aux_rec_nested: ok=false clean=true unsafeCtorOrRec=true
+unsafeDeclaration=true
+lean4_16894_partial_rec_mutual_nested: ok=false clean=true
+partialOrUnsafeRecDependency=true inductiveMetadataMismatch=true
 exploit1_fake_quot_single: ok=false clean=true forgedQuotDeclaration=true
 exploit1_fake_quot_dag: ok=false clean=true forgedQuotDeclaration=true
-exploit2_index_as_param_mutual: ok=false clean=true inductiveMetadataMismatch=true
+exploit2_index_as_param_mutual: ok=false clean=true
+inductiveMetadataMismatch=true
 exploit2_not_rec_single: ok=false clean=true inductiveMetadataMismatch=true
 exploit2_not_rec_nested: ok=false clean=true inductiveMetadataMismatch=true
 exploit2_not_nested: ok=false clean=true inductiveMetadataMismatch=true
@@ -846,7 +875,8 @@ exploit3_circular_dup_tri: ok=false clean=true loadedEnvMismatch=true
 exploit3_acyclic_dup_tri_one: ok=true replay=true
 exploit3_circular_dup_shadowed_mid: ok=false clean=true loadedEnvMismatch=true
 exploit3_local_axiom_dup_hiding: ok=false clean=true unapprovedAxiom=true
-exploit_subsumed_toolchain_axiom: ok=false clean=true inventoryMismatch=true compilerOverrideAttribute=true
+exploit_subsumed_toolchain_axiom: ok=false clean=true inventoryMismatch=true
+compilerOverrideAttribute=true
 forged_defn_all: ok=false clean=true declarationAllMismatch=true
 forged_thm_all: ok=false clean=true declarationAllMismatch=true
 forged_companion_all: ok=false clean=true compilerOverrideAttribute=true

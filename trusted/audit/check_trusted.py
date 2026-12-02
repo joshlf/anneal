@@ -53,13 +53,14 @@ OLEAN_AUDIT_MODES = ("olean-audit", "olean-downstream-audit")
 # The export pre-validator and checker quorum behind `--quorum-check`.
 QUORUM_VALIDATOR = "trusted/audit/quorum_validator.py"
 QUORUM_PHASE = "quorum-check"
-# Downstream modules compiled concurrently (`--downstream-jobs`). Under `--fast` two
-# single-threaded `-M3072` compiles still fit an 8 GiB / 3-thread host.
+# Downstream modules compiled concurrently (`--downstream-jobs`). Under `--fast`
+# two single-threaded `-M3072` compiles still fit an 8 GiB / 3-thread host.
 DEFAULT_FAST_DOWNSTREAM_JOBS, MAX_DOWNSTREAM_JOBS = 2, 16
 ROOT_MANIFEST = "trusted/root-manifest.sha256"
 ROOT_MANIFEST_PHASE = "root-manifest"
-# The trusted checker, the compiled environment auditor and the quorum validator must always be
-# covered by the root manifest, next to the root build inputs it already pins.
+# The trusted checker, the compiled environment auditor and the quorum validator
+# must always be covered by the root manifest, next to the root build inputs it
+# already pins.
 ROOT_MANIFEST_REQUIRED = ("trusted/audit/check_trusted.py", OLEAN_AUDITOR, QUORUM_VALIDATOR)
 ROOT_MANIFEST_REPO_REQUIRED = (
     "Cargo.toml",
@@ -192,11 +193,11 @@ def resolve_downstream_jobs(value, fast: bool) -> int:
     return value
 
 
-# `SA_NOCLDWAIT` and Linux `SYS_rt_sigaction` numbers on 64-bit x86 and Arm.
-# Querying the kernel syscall directly avoids libc `struct sigaction` layout
-# differences (glibc puts `sa_mask` before `int sa_flags`; musl puts `unsigned
-# long sa_flags` at offset 8): the kernel ABI is `[sa_handler:8, sa_flags:8,
-# sa_restorer:8, sa_mask:8]` (`sigsetsize = 8`) on every Linux libc.
+# `SA_NOCLDWAIT`, and the number of the Linux `rt_sigaction` system call on
+# 64-bit x86 and Arm. The kernel is asked directly, so that the layout a libc
+# gives its own `struct sigaction` does not matter. The kernel's is the
+# handler, the `unsigned long` flags, the restorer, and the mask (8 bytes,
+# which is the `sigsetsize` passed).
 _SA_NOCLDWAIT = 0x2
 _RT_SIGACTION_NRS = {"x86_64": 13, "aarch64": 134}
 _RT_SIGACTION_NR = (
@@ -1669,8 +1670,9 @@ class Checker:
                         self.graph[module] = edge_list
                         release(module)
                         continue
-                    # The setup lists the artifacts committed so far; it is on disk before the
-                    # worker starts, so no worker ever reads `self.artifacts`.
+                    # The setup lists the artifacts committed so far; it is on
+                    # disk before the worker starts, so no worker ever reads
+                    # `self.artifacts`.
                     setup = self.make_setup(module, edge_list)
                     setup_path = self.stage / f"{module}.setup.json"
                     setup_path.write_text(json.dumps(setup))
@@ -1723,8 +1725,9 @@ class Checker:
         """Compile theory/, examples/, and tests/ against audited Trusted artifacts and run downstream-audit."""
         if targets is None:
             targets = DOWNSTREAM_TARGETS
-        # One target per module and per source path, whatever `--downstream-jobs` is: a second
-        # entry would collide on the staged source, output, or setup file.
+        # One target per module and per source path, whatever
+        # `--downstream-jobs` is: a second entry would collide on the staged
+        # source, output, or setup file.
         if len({module for module, _, _, _ in targets}) != len(targets):
             raise Failure(1, "preflight", "duplicate downstream target module")
         if len({path for _, path, _, _ in targets}) != len(targets):
@@ -1792,8 +1795,9 @@ class Checker:
         # `LEAN_NUM_THREADS` (`ANNEAL_AUDIT_LEAN_THREADS`, default 2) with `-M4096` headroom:
         # `Elab.async=true` + `-M2048` causes intermittent "excessive memory consumption"
         # aborts on large theory modules (e.g. Anneal.PureMirExec), while `-j{LEAN_NUM_THREADS}`
-        # avoids oversubscribing 8 GiB hosts. With more than one downstream job each compile is
-        # single-threaded with `-M3072`, so that two of them fit such a host.
+        # avoids oversubscribing 8 GiB hosts. With more than one downstream job
+        # each compile is single-threaded with `-M3072`, so that two of them fit
+        # such a host.
         jobs = self.downstream_jobs
         common_flags = ["-t0", "-DElab.async=false", "-Ddebug.skipKernelTC=false", "-DwarningAsError=true"]
         if not self.fast:
@@ -8953,8 +8957,9 @@ def quorum_check(checkout: Path, request_path: Path, base_snapshot: Path | None 
 
 
 def main() -> int:
-    # An ignored SIGCHLD is inherited across `exec`. The kernel then discards the exit status of
-    # every child, and `subprocess` reports a failing Lean or a rejecting checker as exit code 0.
+    # An ignored SIGCHLD is inherited across `exec`. The kernel then discards
+    # the exit status of every child, and `subprocess` reports a failing Lean or
+    # a rejecting checker as exit code 0.
     if hasattr(signal, "SIGCHLD"):
         try:
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)

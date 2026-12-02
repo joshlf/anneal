@@ -48,10 +48,11 @@ and no plugins, and then audits what the compiled artifacts actually contain:
 * compiled code that exists but was not loaded (signatures or LCNF bodies without IR, opaque IR
   stubs, postponed compilation), IR callee resolution and IR helper ownership;
 * statement-origin separation for claim modules, and a full kernel replay of every
-  non-toolchain declaration on top of the toolchain-only environment. The replay is guarded on
-  both sides: what it does not check (quotient declarations, inductive metadata, unsafe
-  constructors and recursors, mutual `all` lists) is checked before it, and afterwards every
-  stored copy of every declaration is held against the environment the kernel returned.
+  non-toolchain declaration on top of the toolchain-only environment. The replay
+  is guarded on both sides: what it does not check (quotient declarations,
+  inductive metadata, unsafe constructors and recursors, mutual `all` lists) is
+  checked before it, and afterwards every stored copy of every declaration is
+  held against the environment the kernel returned.
 
 Native-evaluation axioms are never accepted by a trust-gating request. When a diagnostic request
 sets `allowProvisionalNative`, well-formed native axioms are re-checked by a bounded `Meta.whnf`
@@ -1571,21 +1572,24 @@ def genuineCompanion (L : Loaded) (ci : ConstantInfo) : Except String Unit := do
 
 /-! ## Replay closure and loaded-environment guards
 
-`Lean.Kernel.Environment.replay` (Lean 4.34.1) re-checks definitions, theorems, opaques and
-axioms, regenerates inductive types from their stored types and constructor types, and compares
-only the stored *constructors* and *recursors* with what it regenerated. Three things reach an
-accepted environment unchecked unless they are closed here:
+`Lean.Kernel.Environment.replay` (Lean 4.34.1) re-checks definitions, theorems,
+opaques and axioms, regenerates inductive types from their stored types and
+constructor types, and compares only the stored *constructors* and *recursors*
+with what it regenerated. Three things reach an accepted environment unchecked
+unless they are closed here:
 
-* A `.quotInfo` constant is replayed as the argument-less `Declaration.quotDecl`, a no-op once
-  `Quot` exists, so a quotient declaration of any name and type (`FakeQuot : False`) is never
-  checked and is not even part of the replayed environment.
-* A stored `InductiveVal` is never compared with the regenerated one, so `numParams`,
-  `numIndices`, `numNested`, `isRec` and `isReflexive` can be forged; and a constant that is
-  `unsafe` or `partial` is skipped altogether, including the constructor or recursor of a safe
-  inductive type (lean4#16894, `ff058336`).
-* When several modules store one theorem, `finalizeImport` serves the copy of the last module
-  while attributing the name to the first, so the copy the environment serves need not be the
-  copy that was replayed.
+* A `.quotInfo` constant is replayed as the argument-less
+  `Declaration.quotDecl`, a no-op once `Quot` exists, so a quotient declaration
+  of any name and type (`FakeQuot : False`) is never checked and is not even
+  part of the replayed environment.
+* A stored `InductiveVal` is never compared with the regenerated one, so
+  `numParams`, `numIndices`, `numNested`, `isRec` and `isReflexive` can be
+  forged; and a constant that is `unsafe` or `partial` is skipped altogether,
+  including the constructor or recursor of a safe inductive type (lean4#16894,
+  `ff058336`).
+* When several modules store one theorem, `finalizeImport` serves the copy of
+  the last module while attributing the name to the first, so the copy the
+  environment serves need not be the copy that was replayed.
 -/
 
 def quotKindEq : QuotKind → QuotKind → Bool
@@ -1595,9 +1599,9 @@ def quotKindEq : QuotKind → QuotKind → Bool
   | .ind, .ind => true
   | _, _ => false
 
-/-- Field-by-field equality of two stored declarations, for all eight kinds (`InductiveVal` and
-`QuotVal` have no `BEq` instance upstream). Expressions are compared with the kernel's structural
-equality, which ignores binder names. -/
+/-- Field-by-field equality of two stored declarations, for all eight kinds
+(`InductiveVal` and `QuotVal` have no `BEq` instance upstream). Expressions are
+compared with the kernel's structural equality, which ignores binder names. -/
 def constantInfoExactEq (a b : ConstantInfo) : Bool :=
   match a, b with
   | .axiomInfo x, .axiomInfo y => x == y
@@ -1614,17 +1618,19 @@ def constantInfoExactEq (a b : ConstantInfo) : Bool :=
   | .recInfo x, .recInfo y => x == y
   | _, _ => false
 
-/-- Are `a` and `b` two proofs of one theorem: the same name, universe parameters, statement and
-`all`? This is the only duplication of a declaration with a body that `finalizeImport` admits. -/
+/-- Are `a` and `b` two proofs of one theorem: the same name, universe
+parameters, statement and `all`? This is the only duplication of a declaration
+with a body that `finalizeImport` admits. -/
 def sameTheoremStatement (a b : ConstantInfo) : Bool :=
   match a, b with
   | .thmInfo x, .thmInfo y =>
     x.name == y.name && x.levelParams == y.levelParams && x.type == y.type && x.all == y.all
   | _, _ => false
 
-/-- Whether `target` is reachable in the declaration graph `lookup` (augmented with any additional
-edges in `extraDeclEdges`, such as shadowed duplicate theorem copies across modules) starting from
-`roots`. Total and fuel-bounded; fails closed (`true`) on fuel exhaustion. -/
+/-- Whether `target` is reachable in the declaration graph `lookup` (augmented
+with any additional edges in `extraDeclEdges`, such as shadowed duplicate
+theorem copies across modules) starting from `roots`. Total and fuel-bounded;
+fails closed (`true`) on fuel exhaustion. -/
 def reachesDecl (lookup : Name → Option ConstantInfo) (roots : Array Name) (target : Name)
     (fuel : Nat) (extraDeclEdges : Std.HashMap Name NameSet := {}) : Bool := Id.run do
   let mut visited : NameSet := {}
@@ -1651,7 +1657,8 @@ def reachesDecl (lookup : Name → Option ConstantInfo) (roots : Array Name) (ta
             pending := d :: pending
   return !pending.isEmpty
 
-/-- A name that `kenv` does not declare, for checking a theorem copy next to the replayed one. -/
+/-- A name that `kenv` does not declare, for checking a theorem copy next to the
+replayed one. -/
 def freshTheoremCheckName (kenv : Kernel.Environment) (base : Name) : Option Name := Id.run do
   let stem := base.str "_olean_auditor_theorem_copy"
   let mut candidate := stem
@@ -1660,15 +1667,18 @@ def freshTheoremCheckName (kenv : Kernel.Environment) (base : Name) : Option Nam
     candidate := stem.appendIndexAfter i
   return none
 
-/-- A theorem, typically a lazily realized reserved one (`.eq_def`, `.eq_1`, ...), may be stored by
-several audited modules with different proofs of the same statement; the environment serves one
-of them. A copy `cand` that differs from the declaration `kci` the kernel replayed is accepted only
-as another proof of that statement (`sameTheoremStatement`): a closed, acyclic proof that cannot
-reach the theorem itself in `kenv`, `loaded`, or the union with shadowed duplicate copies
-(`extraDeclEdges` — blocking direct self-proofs, 2-hop cycles `T -> helper -> T`, served-copy
-cycles `T1 -> T2 -> T1`, and shadowed middle-module cycles) and that the kernel accepts against
-the replayed environment `kenv` under a fresh name. The caller audits the dependencies of every
-copy and never calls this on an environment that reaches a kernel-native evaluator. -/
+/-- A theorem, typically a lazily realized reserved one (`.eq_def`, `.eq_1`,
+...), may be stored by several audited modules with different proofs of the same
+statement; the environment serves one of them. A copy `cand` that differs from
+the declaration `kci` the kernel replayed is accepted only as another proof of
+that statement (`sameTheoremStatement`): a closed, acyclic proof that cannot
+reach the theorem itself in `kenv`, `loaded`, or the union with shadowed
+duplicate copies (`extraDeclEdges` — blocking direct self-proofs, 2-hop cycles
+`T -> helper -> T`, served-copy cycles `T1 -> T2 -> T1`, and shadowed
+middle-module cycles) and that the kernel accepts against the replayed
+environment `kenv` under a fresh name. The caller audits the dependencies of
+every copy and never calls this on an environment that reaches a kernel-native
+evaluator. -/
 def kernelAcceptsTheoremCopy (loaded kenv : Kernel.Environment) (kci cand : ConstantInfo)
     (fuel : Nat) (extraDeclEdges : Std.HashMap Name NameSet := {}) : IO Bool := do
   unless sameTheoremStatement kci cand do return false
@@ -2381,8 +2391,9 @@ def checkStatementOrigin (L : Loaded) (thm : Name) (m : Name) (fuel : Nat) : Aud
   unless done do report "auditFuelExhausted" thm m "statement-origin walk exhausted its fuel"
 
 /-- Kernel dependency closure from `roots` (visited-at-push, so iterations are bounded by the
-number of constants). `extraDeclEdges` merges dependencies from every shadowed duplicate copy of a
-declaration so a later module's copy cannot hide an earlier copy's axioms or classical usage. -/
+number of constants). `extraDeclEdges` merges dependencies from every shadowed
+duplicate copy of a declaration so a later module's copy cannot hide an earlier
+copy's axioms or classical usage. -/
 def closure (L : Loaded) (roots : Array Name) (visited0 : NameSet) (genuine : NameSet)
     (localOk : Name → Bool) (fuel : Nat) (label : Name)
     (allowClassical : Bool := L.req.allowClassicalChoice)
@@ -3768,16 +3779,18 @@ def inInductiveBlock : ConstantInfo → Bool
   | .inductInfo _ | .ctorInfo _ | .recInfo _ => true
   | _ => false
 
-/-- `def` and `theorem` may share a mutual block in Lean (e.g., a `Prop`-valued `def` or
-`instance` mutually recursive with a `theorem`); `opaque` only pairs with `opaque`. -/
+/-- `def` and `theorem` may share a mutual block in Lean (e.g., a `Prop`-valued
+`def` or `instance` mutually recursive with a `theorem`); `opaque` only pairs
+with `opaque`. -/
 def mutualAllKindsCompat : ConstantInfo → ConstantInfo → Bool
   | .defnInfo _, .defnInfo _ | .defnInfo _, .thmInfo _
   | .thmInfo _, .defnInfo _ | .thmInfo _, .thmInfo _
   | .opaqueInfo _, .opaqueInfo _ => true
   | _, _ => false
 
-/-- `all` of a definition, theorem or opaque names its mutual block: non-empty, duplicate-free,
-containing the declaration, and shared by every member of a compatible declaration kind. -/
+/-- `all` of a definition, theorem or opaque names its mutual block: non-empty,
+duplicate-free, containing the declaration, and shared by every member of a
+compatible declaration kind. -/
 def checkMutualAll (replayLocals : Std.HashMap Name ConstantInfo) (ci : ConstantInfo)
     (peers : List Name) (m : Name) : AuditM Unit := do
   let n := ci.name
@@ -3793,7 +3806,8 @@ def checkMutualAll (replayLocals : Std.HashMap Name ConstantInfo) (ci : Constant
     | none =>
       report "declarationAllMismatch" n m s!"mutual peer {p} is not a replayed declaration"
 
-/-- A recursor of the block of `iv`: replayed, safe, and over the same mutual block. -/
+/-- A recursor of the block of `iv`: replayed, safe, and over the same mutual
+block. -/
 def checkBlockRecursor (replayLocals : Std.HashMap Name ConstantInfo) (recName : Name)
     (iv : InductiveVal) (m : Name) : AuditM Unit := do
   match replayLocals[recName]? with
@@ -3806,13 +3820,15 @@ def checkBlockRecursor (replayLocals : Std.HashMap Name ConstantInfo) (recName :
     report "inductiveMetadataMismatch" recName m
       s!"recursor of {iv.name} is not a replayed recursor"
 
-/-- An inductive type must be replayed together with its whole block: every mutual peer (agreeing
-on the kernel-computed block flags), every constructor at its index, `<T>.rec`, and
-`<first>.rec_k` for each of the `numNested` auxiliary types. Recursor names are built with
-`Name.str`, as the kernel builds them: `++` would move the macro scopes of a hygienic type name.
-Exact `isRec` / `numParams` / `numIndices` / `numNested` / `isReflexive` values are then verified
-against the kernel-regenerated `InductiveVal` in `checkReplayedDeclarations` (avoiding syntactic
-false positives on constructor types containing `let` bindings or reducible type aliases). -/
+/-- An inductive type must be replayed together with its whole block: every
+mutual peer (agreeing on the kernel-computed block flags), every constructor at
+its index, `<T>.rec`, and `<first>.rec_k` for each of the `numNested` auxiliary
+types. Recursor names are built with `Name.str`, as the kernel builds them: `++`
+would move the macro scopes of a hygienic type name. Exact `isRec` / `numParams`
+/ `numIndices` / `numNested` / `isReflexive` values are then verified against
+the kernel-regenerated `InductiveVal` in `checkReplayedDeclarations` (avoiding
+syntactic false positives on constructor types containing `let` bindings or
+reducible type aliases). -/
 def checkInductiveBlock (replayLocals : Std.HashMap Name ConstantInfo)
     (recsByHead : Std.HashMap Name (Array RecursorVal)) (iv : InductiveVal) (m : Name) :
     AuditM Unit := do
@@ -3861,10 +3877,11 @@ def checkInductiveBlock (replayLocals : Std.HashMap Name ConstantInfo)
       report "inductiveMetadataMismatch" n m
         s!"{count} recursors for {iv.all.length} types and numNested = {iv.numNested}"
 
-/-- Structure that `Kernel.Environment.replay` relies on without checking it, verified on the
-exact map handed to the replay (see "Replay closure and loaded-environment guards"). Any report
-keeps the replay from running at all, which is also what keeps it from indexing a constructor,
-recursor or mutual peer that is missing from the map. -/
+/-- Structure that `Kernel.Environment.replay` relies on without checking it,
+verified on the exact map handed to the replay (see "Replay closure and
+loaded-environment guards"). Any report keeps the replay from running at all,
+which is also what keeps it from indexing a constructor, recursor or mutual peer
+that is missing from the map. -/
 def checkPreReplayInvariants (L : Loaded) (replayLocals : Std.HashMap Name ConstantInfo) :
     AuditM Unit := do
   let entries := replayLocals.toList
@@ -3882,9 +3899,9 @@ def checkPreReplayInvariants (L : Loaded) (replayLocals : Std.HashMap Name Const
     unless ci.levelParams.all (fun u => !u.isAnonymous) && namesNodup ci.levelParams do
       report "inventoryMismatch" n m "anonymous or duplicate universe parameter"
     if ci.isUnsafe || ci.isPartial then
-      -- The replay drops these from its work list. For a definition that is the declaration's
-      -- own violation; for a member of an inductive block it would leave a forged constructor
-      -- or recursor of a safe type unchecked.
+      -- The replay drops these from its work list. For a definition that is the
+      -- declaration's own violation; for a member of an inductive block it
+      -- would leave a forged constructor or recursor of a safe type unchecked.
       let tag :=
         if inInductiveBlock ci then "unsafeCtorOrRec"
         else if ci.isPartial then "partialOrUnsafeRecDependency"
@@ -3913,9 +3930,10 @@ def checkPreReplayInvariants (L : Loaded) (replayLocals : Std.HashMap Name Const
     | .opaqueInfo v => checkMutualAll replayLocals ci v.all m
     | .axiomInfo _ => pure ()
 
-/-- After the replay: every replayed declaration is exactly what the kernel now holds under its
-name. For constructors and recursors the replay itself compares; this adds the inductive types
-(`numParams`, `numIndices`, `numNested`, `isRec`, `isReflexive`, ...) and everything else. -/
+/-- After the replay: every replayed declaration is exactly what the kernel now
+holds under its name. For constructors and recursors the replay itself compares;
+this adds the inductive types (`numParams`, `numIndices`, `numNested`, `isRec`,
+`isReflexive`, ...) and everything else. -/
 def checkReplayedDeclarations (L : Loaded) (replayLocals : Std.HashMap Name ConstantInfo)
     (kenv : Kernel.Environment) : AuditM Unit := do
   for (n, ci) in replayLocals.toList do
@@ -3928,11 +3946,12 @@ def checkReplayedDeclarations (L : Loaded) (replayLocals : Std.HashMap Name Cons
     | none =>
       report "loadedEnvMismatch" n m "declaration is absent from the replayed kernel environment"
 
-/-- After the replay: every copy of every declaration of every audited module, and the copy the
-loaded environment serves under that name, is the kernel-checked declaration, or else another
-proof of the same theorem that the kernel accepts (`kernelAcceptsTheoremCopy`). Genuine
-code-generation companions are the one exception: `partial` definitions are never replayed, so
-they must be exactly what the environment serves and must be absent from the replayed one. -/
+/-- After the replay: every copy of every declaration of every audited module,
+and the copy the loaded environment serves under that name, is the
+kernel-checked declaration, or else another proof of the same theorem that the
+kernel accepts (`kernelAcceptsTheoremCopy`). Genuine code-generation companions
+are the one exception: `partial` definitions are never replayed, so they must be
+exactly what the environment serves and must be absent from the replayed one. -/
 def checkLoadedEnvAndTheoremCopies (L : Loaded) (genuine : NameSet) (kenv : Kernel.Environment)
     (extraDeclEdges : Std.HashMap Name NameSet := {}) : AuditM Unit := do
   let env := L.env
@@ -3954,11 +3973,13 @@ def checkLoadedEnvAndTheoremCopies (L : Loaded) (genuine : NameSet) (kenv : Kern
         continue
       let some kci := kenv.find? n
         | report "loadedEnvMismatch" n m "declaration missing from the replayed kernel environment"; continue
-      -- Usually the environment serves this very copy, which then is compared once.
+      -- Usually the environment serves this very copy, which then is compared
+      -- once.
       let cands := if constantInfoExactEq stored ci then [ci] else [ci, stored]
       for cand in cands do
         unless constantInfoExactEq cand kci do
-          -- Defense in depth (`A1-1`): never hand the kernel a proof that reaches a native evaluator.
+          -- Defense in depth: never hand the kernel a proof that reaches a
+          -- native evaluator.
           let (nativeReach, _) :=
             reachesNativeEvaluator env (declEdges cand).toArray {} acycFuel
           unless ← (if L.dynamicOk && !nativeReach then
@@ -4021,8 +4042,9 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
           unless nativeRootSet.contains d do
             nativeRootSet := nativeRootSet.insert d
             nativeRoots := nativeRoots.push d
-        -- Defense in depth: also the copy the environment serves under this name when another
-        -- module's proof of the same theorem replaced this one.
+        -- Defense in depth: also the copy the environment serves under this
+        -- name when another module's proof of the same theorem replaced this
+        -- one.
         if let some stored := env.checked.get.find? ci.name then
           unless constantInfoExactEq stored ci do
             for d in declEdges stored do
@@ -4091,20 +4113,23 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
       if modSeen.contains n then
         report "inventoryMismatch" n m "duplicate declaration in module"
       modSeen := modSeen.insert n
-      -- `Quot`, `Quot.mk`, `Quot.lift` and `Quot.ind` belong to the toolchain; the kernel replay
-      -- would not check a quotient declaration stored anywhere else.
+      -- `Quot`, `Quot.mk`, `Quot.lift` and `Quot.ind` belong to the toolchain;
+      -- the kernel replay would not check a quotient declaration stored
+      -- anywhere else.
       if ci matches .quotInfo _ then
         report "forgedQuotDeclaration" n m
           "quotient declaration outside the pinned toolchain: the kernel replay does not check it"
       let some om := origin? env n | report "inventoryMismatch" n m "declaration without origin"; continue
       if om != m then
-        -- Several audited modules may store proofs of one theorem (typically a lazily realized
-        -- `.eq_1`, `.congr_simp`, ...); the environment attributes the name to the first of them
-        -- and serves the proof of the last. The declaration is audited once, in the module it is
-        -- attributed to. Every other copy must be a proof of the same statement; its
-        -- dependencies are audited under the policy of the module that stores it (and merged into
-        -- `extraDeclEdges` so no shadowed copy hides an axiom or classical dependency), and the
-        -- kernel checks the proof itself after the replay (`checkLoadedEnvAndTheoremCopies`).
+        -- Several audited modules may store proofs of one theorem (typically a
+        -- lazily realized `.eq_1`, `.congr_simp`, ...); the environment
+        -- attributes the name to the first of them and serves the proof of the
+        -- last. The declaration is audited once, in the module it is attributed
+        -- to. Every other copy must be a proof of the same statement; its
+        -- dependencies are audited under the policy of the module that stores
+        -- it (and merged into `extraDeclEdges` so no shadowed copy hides an
+        -- axiom or classical dependency), and the kernel checks the proof
+        -- itself after the replay (`checkLoadedEnvAndTheoremCopies`).
         unless req.modules.contains om && nonToolchain.contains om do
           report "inventoryMismatch" n m s!"declaration attributed to {om}"
         if toolchainNames.contains n || n.getRoot == `Init || n.getRoot == `Std || n.getRoot == `Lean then
@@ -4142,9 +4167,9 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
       | none => report "inventoryMismatch" n m "declaration missing from the kernel environment"
       | some stored =>
         unless constantInfoExactEq stored ci do
-          -- The environment serves another module's proof of this theorem. Both proofs are
-          -- audited here (and merged into `extraDeclEdges`), and the kernel checks both after
-          -- the replay.
+          -- The environment serves another module's proof of this theorem. Both
+          -- proofs are audited here (and merged into `extraDeclEdges`), and the
+          -- kernel checks both after the replay.
           if sameTheoremStatement ci stored then
             extraEdges := (extraEdges.push (m, declEdges ci)).push (m, declEdges stored)
             extraDeclEdges := extraDeclEdges.insert n
@@ -4317,8 +4342,9 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
   -- Kernel replay of every non-toolchain declaration on the toolchain-only environment.
   let baseRoots := env.header.modules.filterMap fun (m : EffectiveImport) =>
     if toolchainProv.contains m.module then some m.module else none
-  -- What the replay relies on without checking it. This always runs, so that its findings are
-  -- reported even when another violation already keeps the replay from running.
+  -- What the replay relies on without checking it. This always runs, so that
+  -- its findings are reported even when another violation already keeps the
+  -- replay from running.
   checkPreReplayInvariants L replayLocals
   let mut replayed := false
   if (← get).violations.isEmpty then
@@ -4326,8 +4352,9 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
     match ← (EIO.toBaseIO (base.toKernelEnv.replay replayLocals)) with
     | .ok kenv =>
       replayed := true
-      -- The replay returns the environment the kernel actually built. Every stored copy of every
-      -- audited declaration, and what the loaded environment serves, is held against it.
+      -- The replay returns the environment the kernel actually built. Every
+      -- stored copy of every audited declaration, and what the loaded
+      -- environment serves, is held against it.
       checkReplayedDeclarations L replayLocals kenv
       checkLoadedEnvAndTheoremCopies L genuine kenv extraDeclEdges
     | .error e => report "kernelReplayFailed" .anonymous .anonymous s!"kernel replay failed: {e}"
@@ -4335,12 +4362,14 @@ def auditCore (req : Request) (env : Environment) (libDir : System.FilePath)
 
 /-- Load, check provenance, and audit.
 
-One request per process, by design. `importModules` maps every artifact as a `CompactedRegion`,
-and Lean 4.34.1 does not unmap the regions it already mapped when an import fails part-way
-(lean4#16911); a successful audit keeps three environments mapped until exit as well. A process
-that audits one request and exits pays for neither. An auditor kept alive across requests would
-retain the regions of every failed request, so `check_trusted.py` starts a fresh, time-bounded
-process per request, and this entry point is never to be called twice in one process. -/
+One request per process, by design. `importModules` maps every artifact as a
+`CompactedRegion`, and Lean 4.34.1 does not unmap the regions it already mapped
+when an import fails part-way (lean4#16911); a successful audit keeps three
+environments mapped until exit as well. A process that audits one request and
+exits pays for neither. An auditor kept alive across requests would retain the
+regions of every failed request, so `check_trusted.py` starts a fresh,
+time-bounded process per request, and this entry point is never to be called
+twice in one process. -/
 def audit (req : Request) : IO Json := do
   let startUs ← IO.monoNanosNow
   let realSys ← (IO.FS.realPath req.sysroot) <|> fail s!"cannot resolve sysroot {req.sysroot}"

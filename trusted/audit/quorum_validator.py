@@ -220,7 +220,8 @@ def _check_depth(raw: bytes) -> None:
     if raw.count(b"{") + raw.count(b"[") <= MAX_JSON_DEPTH:
         return
     # Brackets inside strings do not nest; the scan steps over whole strings and
-    # brackets instead of single bytes (an `inductive` record is easily 100 KiB).
+    # brackets instead of single bytes (an `inductive` record is easily 100
+    # KiB).
     depth = 0
     for match in _DEPTH_TOKEN_RE.finditer(raw):
         first = raw[match.start()]
@@ -643,8 +644,9 @@ class _ExportValidator:
             self.err("quot_name_mismatch",
                      f"quot kind {kind!r} must be named "
                      f"{'.'.join(v for _, v in _QUOT_NAMES[kind])}, not {self._show(name)}")
-        # A checker that takes the stored universe parameters at face value and one that
-        # rebuilds the quotient constants itself must not see different arities.
+        # A checker that takes the stored universe parameters at face value and
+        # one that rebuilds the quotient constants itself must not see different
+        # arities.
         lps = fields["levelParams"]
         if lps is not None and len(lps) != _QUOT_LEVEL_PARAMS[kind]:
             self.err("quot_level_params_mismatch",
@@ -824,8 +826,8 @@ class _ExportValidator:
     def finish(self) -> None:
         if self.records == 0:
             return
-        # Lean allows `def` (e.g. a `Prop`-valued def/instance) and `thm` in one mutual block;
-        # `opaque` only pairs with `opaque`.
+        # Lean allows `def` (e.g. a `Prop`-valued def/instance) and `thm` in one
+        # mutual block; `opaque` only pairs with `opaque`.
         mutual_compat = {
             "def": frozenset({"def", "thm"}),
             "thm": frozenset({"def", "thm"}),
@@ -1517,9 +1519,10 @@ def _run_supervised(binary_fd: int, args: list[str], work_dir: str, timeout_sec:
             # reaped (or its status was lost to `ECHILD`), its PID (and, after a
             # `setsid`, the process group and session of that number) may belong
             # to an unrelated process: nothing is signalled by that number any
-            # more. Always follow with a working-directory sweep too, in case the
-            # supervisor died (zombie) right before the tree kill so its
-            # session-separated checker had already reparented away from `proc.pid`.
+            # more. Always follow with a working-directory sweep too, in case
+            # the supervisor died (zombie) right before the tree kill so its
+            # session-separated checker had already reparented away from
+            # `proc.pid`.
             if _poll_child(proc) == "running":
                 _kill_process_tree(proc.pid)
             _kill_by_cwd(work_dir)
@@ -1769,11 +1772,11 @@ def _remove_tree(root: str) -> None:
     shutil.rmtree(root, ignore_errors=True)
 
 
-# `SA_NOCLDWAIT` and Linux `SYS_rt_sigaction` numbers on 64-bit x86 and Arm.
-# Querying the kernel syscall directly avoids libc `struct sigaction` layout
-# differences (glibc puts `sa_mask` before `int sa_flags`; musl puts `unsigned
-# long sa_flags` at offset 8): the kernel ABI is `[sa_handler:8, sa_flags:8,
-# sa_restorer:8, sa_mask:8]` (`sigsetsize = 8`) on every Linux libc.
+# `SA_NOCLDWAIT`, and the number of the Linux `rt_sigaction` system call on
+# 64-bit x86 and Arm. The kernel is asked directly, so that the layout a libc
+# gives its own `struct sigaction` does not matter. The kernel's is the
+# handler, the `unsigned long` flags, the restorer, and the mask (8 bytes,
+# which is the `sigsetsize` passed).
 _SA_NOCLDWAIT = 0x2
 _RT_SIGACTION_NRS = {"x86_64": 13, "aarch64": 134}
 _RT_SIGACTION_NR = (
@@ -2141,7 +2144,8 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
                 entry_report["errors"].append(f"quorum_aborted_uncontained_checker:{uncontained[:64]}")
                 continue
             # Immediately before executing: the pinned inode must still be the
-            # verified one (an earlier checker may have rewritten or chmod-ed it).
+            # verified one (an earlier checker may have rewritten or chmod-ed
+            # it).
             drift = pinned.changed()
             if drift is not None:
                 entry_report["errors"].append(f"checker_binary_modified_since_verification:{drift}")
@@ -2546,7 +2550,8 @@ def _self_test_ndjson(t: _SelfTest) -> None:
     t.check(len(good.split(b"\n")) == len(base.records) + 1 and len(good.decode().splitlines()) > len(base.records),
             "records are split on LF only", "U+2028/U+2029/U+0085 fixture is not live")
 
-    # `con-leche#639` (`ac08fb47`): surrogate escapes, scanned before `json.loads`.
+    # `con-leche#639` (`ac08fb47`): surrogate escapes, scanned before
+    # `json.loads`.
     for label, text, code in (
             ("lone high surrogate", b'"\\ud800"', "lone_high_surrogate_escape"),
             ("lone high surrogate (upper bound)", b'"\\uDBFF"', "lone_high_surrogate_escape"),
@@ -2707,7 +2712,8 @@ def _self_test_ndjson(t: _SelfTest) -> None:
               edited("opq", setter("all", [opq_id, thm_id])), "decl_all_kind_mismatch")
     t.rejects("mutual peer is an inductive type", edited("h", setter("all", [h_id, base.names[("Nat",)]])),
               "decl_all_kind_mismatch")
-    # Valid mutual `def` + `thm` block sharing `all` (Lean 4 allows `Prop`-valued mutual defs/theorems).
+    # Valid mutual `def` + `thm` block sharing `all` (Lean 4 allows
+    # `Prop`-valued mutual defs/theorems).
     m_def, m_thm = next_name, next_name + 1
     t.accepts("valid mutual def + thm block", appended(
         b'{"in":%d,"str":{"pre":0,"str":"mutDef"}}' % m_def,
@@ -2804,7 +2810,8 @@ def _self_test_ndjson(t: _SelfTest) -> None:
               "quot_name_mismatch", "duplicate_quot_kind")
     t.rejects("forged quotient declaration", edited("quot_type", setter("name", base.names[("absentPeer",)])),
               "quot_name_mismatch")
-    # `Quot.{u}`, `Quot.mk.{u}`, `Quot.lift.{u, v}`, `Quot.ind.{u}`: nothing else.
+    # `Quot.{u}`, `Quot.mk.{u}`, `Quot.lift.{u, v}`, `Quot.ind.{u}`: nothing
+    # else.
     u_id, v_id = base.names[("u",)], base.names[("v",)]
     for label, lps in (("quot_type", []), ("quot_type", [u_id, v_id]), ("quot_ctor", []),
                        ("quot_lift", [u_id]), ("quot_lift", []), ("quot_ind", [u_id, v_id])):
@@ -3106,7 +3113,8 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
                 and by_name["lean"]["accepted"] and by_name["lean"]["exitCode"] == 0,
                 f"snapshot tamper ({label}) is charged and repaired", report["checkers"])
 
-    # Binary integrity: content, mode, and unlink+replace, before and after every checker.
+    # Binary integrity: content, mode, and unlink+replace, before and after
+    # every checker.
     for label, attack, drift in (
             ("rewrite", "printf '#!/bin/sh\\nexit 0\\n# forged\\n' > {victim}\n", "content"),
             ("chmod", "chmod 755 {victim}\n", "mode=755"),
@@ -3124,7 +3132,8 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
                 and not by_name["lean"]["ran"] and report["checkersRun"] == 2,
                 f"binary {label} tamper is charged and the binary is refused", report["checkers"])
 
-    # `nanoda_bin` config integrity: tampering with config.json is caught before cleanup.
+    # `nanoda_bin` config integrity: tampering with config.json is caught before
+    # cleanup.
     nanoda_tamper = 'chmod 444 "$1"\nexit 0\n'
     report = run(roster() + [{"name": "nanoda", "kind": "nanoda_bin", **binary(nanoda_tamper)}])
     by_name = {c["name"]: c for c in report["checkers"]}
@@ -3270,9 +3279,9 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
             "stopped supervisor: subtree killed, quorum aborted", report["checkers"])
 
     # A supervisor that is killed by its checker: no authenticated report,
-    # any lingering child in a working-directory subdir is swept by `_kill_by_cwd`,
-    # and the quorum process stays non-dumpable on return while uncontained
-    # descendants could still exist.
+    # any lingering child in a working-directory subdir is swept by
+    # `_kill_by_cwd`, and the quorum process stays non-dumpable on return while
+    # uncontained descendants could still exist.
     sub_pid_file = os.path.join(scratch, "subdir-sleeper.pid")
     kill_sup = (f"mkdir sub && cd sub\n"
                 "sleep 600 &\n"
@@ -3525,19 +3534,35 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
         action[8:16] = _SA_NOCLDWAIT.to_bytes(8, sys.byteorder)
         return libc.syscall(_RT_SIGACTION_NR, signal.SIGCHLD, action, None, 8) == 0
 
+    def kernel_discards_status() -> bool:
+        """Whether the kernel discards the exit status of a child right now.
+        This asks no structure layout: it is what the guard exists for."""
+        probe = subprocess.Popen(["/bin/sh", "-c", "exit 0"], stdin=subprocess.DEVNULL)
+        try:
+            _, status = os.waitpid(probe.pid, 0)
+        except ChildProcessError:
+            probe.returncode = -1
+            return True
+        probe.returncode = os.waitstatus_to_exitcode(status)
+        return False
+
+    t.check(not kernel_discards_status(), "the kernel keeps exit statuses by default")
     for label, install, reason in (("ignored", c_level_ignore, "sigchld_ignored"),
                                    ("SA_NOCLDWAIT", c_level_nocldwait, "sigchld_nocldwait")):
         try:
             installed = install()
             python_view = signal.getsignal(signal.SIGCHLD)
+            discarded = installed and kernel_discards_status()
             report = run(rejecting) if installed else None
         finally:
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         if installed:
-            t.check(python_view == signal.SIG_DFL and not report["accepted"] and report["checkersRun"] == 0
+            t.check(discarded and python_view == signal.SIG_DFL
+                    and not report["accepted"] and report["checkersRun"] == 0
                     and report["errors"] == [f"checker_supervision_unavailable:{reason}"]
-                    and _sigchld_problem() is None,
-                    f"no checker runs while C code has SIGCHLD {label}", (python_view, report, _sigchld_problem()))
+                    and _sigchld_problem() is None and not kernel_discards_status(),
+                    f"no checker runs while C code has SIGCHLD {label}",
+                    (discarded, python_view, report, _sigchld_problem()))
         captured = io.StringIO()
         try:
             installed = install()
@@ -3685,7 +3710,8 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
         if isinstance(target, int):
             st = os.fstat(target)
             if (st.st_dev, st.st_ino) == root_id:
-                # Ensure `sub` is popped before `keep` regardless of dirent order.
+                # Ensure `sub` is popped before `keep` regardless of dirent
+                # order.
                 return ["keep", "sub"]
             if not moved_once and (st.st_dev, st.st_ino) == sub_id:
                 moved_once = True
@@ -3920,7 +3946,8 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
                 "a PID that names no process any more is skipped", (count, by_number, leaked, survived))
         _remove_tree(cwd_dir)
 
-    # A checker cannot forge the supervisor's report: its stdout is another pipe.
+    # A checker cannot forge the supervisor's report: its stdout is another
+    # pipe.
     forged = ('echo \'{"token":"","exit_code":0,"signal":null,"timed_out":false,'
               '"leftover_processes":0,"killed_processes":0,"error":null}\'\nexit 3\n')
     report = run(roster(lean=forged))
