@@ -2104,4 +2104,2192 @@ pub fn check_range_contains(r: &Range<usize>, idx: &usize) -> bool {
 
         let _ = fs::remove_dir_all(&temp_root);
     }
+
+    // ---------------------------------------------------------------------
+    // Capture guard (`crate::ctfe`): constant evaluation and ambient channels
+    // ---------------------------------------------------------------------
+
+    use std::collections::BTreeSet;
+
+    use crate::ctfe;
+    use crate::ctfe_guard::{
+        CtfeAuditReport, CtfeGuardConfig, CtfeHookHits, CtfeViolationKind as K,
+    };
+    use crate::rustc_2026_06_01::driver::{
+        CaptureOutcome, run_capture_from_source_string_for_test, run_capture_with_config,
+    };
+
+    /// Environment variable name used by the fixtures. It is never set in
+    /// the process environment; fixtures inject it with `--env-set`.
+    const GUARD_VAR: &str = "ANNEAL_GUARD_TEST_VAR";
+
+    /// Path of this test module's tests, as the test harness names them.
+    const TEST_PATH: &str = "rustc_2026_06_01::tests::";
+
+    /// Environment variable that turns a test process into the child of
+    /// [`run_capture_in_child`].
+    const CHILD_SPEC_ENV: &str = "ANNEAL_GUARD_TEST_CHILD_SPEC";
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn env_set(var: &str, value: &str) -> Vec<String> {
+        strings(&["-Zunstable-options", "--env-set", &format!("{var}={value}")])
+    }
+
+    /// A scratch directory with one crate under test (`crate/`), compiled
+    /// dependencies (`deps/`), and capture output (`capture/`, `out/`). It
+    /// is removed when the fixture is dropped.
+    struct GuardFixture {
+        root: PathBuf,
+    }
+
+    impl GuardFixture {
+        fn new(label: &str) -> Self {
+            let root = unique_temp_dir(label);
+            for sub in ["crate", "deps", "capture", "out"] {
+                fs::create_dir_all(root.join(sub)).expect("create fixture directory");
+            }
+            Self { root }
+        }
+
+        fn capture_dir(&self) -> PathBuf {
+            self.root.join("capture")
+        }
+
+        fn write(&self, rel: &str, contents: &str) -> PathBuf {
+            let path = self.root.join(rel);
+            fs::create_dir_all(path.parent().expect("fixture file has a parent"))
+                .expect("create fixture subdirectory");
+            fs::write(&path, contents).expect("write fixture file");
+            path
+        }
+
+        fn manifest_path(&self, unit: &str) -> PathBuf {
+            self.capture_dir()
+                .join(unit)
+                .join("UnitCaptureManifest.json")
+        }
+
+        /// Compiles a dependency without capture and returns its artifact.
+        fn build_dep(&self, name: &str, crate_type: &str, source: &str, extra: &[&str]) -> PathBuf {
+            let src = self.write(&format!("deps/{name}_src.rs"), source);
+            let deps = self.root.join("deps");
+            let mut args = strings(&[
+                "anneal-rustc-capture",
+                "rustc",
+                "--crate-name",
+                name,
+                "--crate-type",
+                crate_type,
+                "--edition=2021",
+                "--out-dir",
+            ]);
+            args.push(deps.to_string_lossy().into_owned());
+            args.extend(strings(extra));
+            args.push(src.to_string_lossy().into_owned());
+            assert_eq!(
+                run_with_args(&args, None, None),
+                0,
+                "dependency `{name}` must compile"
+            );
+            let artifact = deps.join(match crate_type {
+                "proc-macro" => format!("lib{name}.so"),
+                _ => format!("lib{name}.rlib"),
+            });
+            assert!(artifact.exists(), "missing {}", artifact.display());
+            artifact
+        }
+
+        fn extern_arg(alias: &str, artifact: &Path) -> Vec<String> {
+            vec![
+                "--extern".to_owned(),
+                format!("{alias}={}", artifact.display()),
+            ]
+        }
+
+        fn capture_args(&self, crate_name: &str, root_file: &str, extra: &[String]) -> Vec<String> {
+            let mut args = strings(&[
+                "anneal-rustc-capture",
+                "rustc",
+                "--crate-name",
+                crate_name,
+                "--crate-type",
+                "lib",
+                "--edition=2021",
+                "--out-dir",
+            ]);
+            args.push(self.root.join("out").to_string_lossy().into_owned());
+            args.extend(extra.iter().cloned());
+            args.push(root_file.to_owned());
+            args
+        }
+
+        /// Captures `source` as crate `crate_name` under `config`.
+        fn capture_with(
+            &self,
+            crate_name: &str,
+            source: &str,
+            extra: &[String],
+            config: CtfeGuardConfig,
+        ) -> CaptureOutcome {
+            let root_file = self.write("crate/lib.rs", source);
+            run_capture_with_config(
+                &self.capture_args(crate_name, &root_file.to_string_lossy(), extra),
+                Some(self.capture_dir()),
+                None,
+                None,
+                config,
+            )
+        }
+
+        /// Captures `source` as crate `crate_name` under the strict guard.
+        fn capture(&self, crate_name: &str, source: &str, extra: &[String]) -> CaptureOutcome {
+            self.capture_with(crate_name, source, extra, CtfeGuardConfig::strict())
+        }
+
+        /// The Lean modules written for `unit`.
+        fn lean_files(&self, unit: &str) -> Vec<PathBuf> {
+            fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+                let Ok(entries) = fs::read_dir(dir) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(&path, out);
+                    } else if path.extension().is_some_and(|ext| ext == "lean") {
+                        out.push(path);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(&self.capture_dir().join(unit), &mut out);
+            out
+        }
+    }
+
+    impl Drop for GuardFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn guard_report(outcome: &CaptureOutcome) -> &CtfeAuditReport {
+        outcome
+            .report
+            .as_ref()
+            .expect("a capture session returns a guard report")
+    }
+
+    /// Asserts that the capture was published: exit code 0, a clean and
+    /// completed report, and a parseable manifest on disk.
+    fn assert_published(fx: &GuardFixture, unit: &str, outcome: &CaptureOutcome) {
+        let report = guard_report(outcome);
+        assert!(
+            report.is_clean(),
+            "{unit}: expected a clean report, got completed={} violations={:#?}",
+            report.completed,
+            report.violations
+        );
+        assert_eq!(outcome.exit_code, 0, "{unit}: exit code");
+        assert!(outcome.manifest_published, "{unit}: manifest_published");
+        let manifest = fs::read_to_string(fx.manifest_path(unit))
+            .unwrap_or_else(|e| panic!("{unit}: published manifest must exist: {e}"));
+        let parsed = UnitCaptureManifest::from_json_str(&manifest).expect("parse manifest");
+        assert!(parsed.compilation_succeeded);
+        assert!(
+            !fx.lean_files(unit).is_empty(),
+            "{unit}: Lean modules must exist"
+        );
+    }
+
+    /// Asserts that the capture was refused with (at least) the `expected`
+    /// violations, each given as a kind and a substring of its subject, and
+    /// that nothing was published or left behind.
+    fn assert_refused(
+        fx: &GuardFixture,
+        unit: &str,
+        outcome: &CaptureOutcome,
+        expected: &[(K, &str)],
+    ) {
+        let report = guard_report(outcome);
+        for (kind, needle) in expected {
+            assert!(
+                report.has(*kind, needle),
+                "{unit}: missing {kind:?} with subject containing `{needle}` in {:#?}",
+                report.violations
+            );
+        }
+        assert!(!report.is_clean(), "{unit}: report must not be clean");
+        assert_ne!(outcome.exit_code, 0, "{unit}: exit code must be non-zero");
+        assert!(!outcome.manifest_published, "{unit}: manifest_published");
+        assert!(
+            !fx.manifest_path(unit).exists(),
+            "{unit}: a refused capture must not leave a manifest"
+        );
+        assert!(
+            fx.lean_files(unit).is_empty(),
+            "{unit}: a refused capture must not leave Lean modules: {:?}",
+            fx.lean_files(unit)
+        );
+    }
+
+    /// Asserts that the report holds exactly the given violation kinds.
+    fn assert_kinds(unit: &str, report: &CtfeAuditReport, expected: &[K]) {
+        let expected: BTreeSet<K> = expected.iter().copied().collect();
+        let actual: BTreeSet<K> = report.kinds().into_iter().collect();
+        assert_eq!(
+            actual, expected,
+            "{unit}: violation kinds differ: {:#?}",
+            report.violations
+        );
+    }
+
+    /// Captures one single-file crate under the strict guard and asserts
+    /// that it is refused with exactly the given kinds.
+    fn expect_refusal(unit: &str, source: &str, extra: &[String], expected: &[(K, &str)]) {
+        let fx = GuardFixture::new(unit);
+        let outcome = fx.capture(unit, source, extra);
+        assert_refused(&fx, unit, &outcome, expected);
+        let kinds: Vec<K> = expected.iter().map(|(kind, _)| *kind).collect();
+        assert_kinds(unit, guard_report(&outcome), &kinds);
+    }
+
+    /// Captures one single-file crate under the strict guard and asserts
+    /// that it is published.
+    fn expect_published(unit: &str, source: &str, extra: &[String]) -> CtfeAuditReport {
+        let fx = GuardFixture::new(unit);
+        let outcome = fx.capture(unit, source, extra);
+        assert_published(&fx, unit, &outcome);
+        guard_report(&outcome).clone()
+    }
+
+    /// The sysroot of the toolchain running this test, for child processes
+    /// whose working directory has no toolchain file.
+    fn test_sysroot() -> String {
+        let output = Command::new("rustc")
+            .arg("--print")
+            .arg("sysroot")
+            .output()
+            .expect("run rustc --print sysroot");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .expect("sysroot is UTF-8")
+            .trim()
+            .to_owned()
+    }
+
+    /// In a child process started by [`run_capture_in_child`]: runs the
+    /// capture the parent described and writes its outcome next to the
+    /// description. Returns whether this process is such a child.
+    fn run_child_capture_if_requested() -> bool {
+        let Ok(spec_path) = std::env::var(CHILD_SPEC_ENV) else {
+            return false;
+        };
+        let spec = fs::read_to_string(&spec_path).expect("read child spec");
+        let mut lines = spec.lines();
+        let capture_dir = PathBuf::from(lines.next().expect("capture dir line"));
+        let args: Vec<String> = lines.map(str::to_owned).collect();
+        fs::write(format!("{spec_path}.started"), "").expect("write child start marker");
+        let outcome = run_capture_with_config(
+            &args,
+            Some(capture_dir),
+            None,
+            None,
+            CtfeGuardConfig::strict(),
+        );
+        let report_json = outcome
+            .report
+            .as_ref()
+            .map(CtfeAuditReport::to_json_string)
+            .unwrap_or_default();
+        fs::write(
+            format!("{spec_path}.outcome"),
+            format!(
+                "{}\n{}\n{report_json}",
+                outcome.exit_code, outcome.manifest_published
+            ),
+        )
+        .expect("write child outcome");
+        true
+    }
+
+    struct ChildCapture {
+        status: std::process::ExitStatus,
+        /// Whether the child reached the point of starting the capture.
+        started: bool,
+        /// Exit code, `manifest_published`, and report JSON, if the capture
+        /// returned at all.
+        outcome: Option<(i32, bool, String)>,
+    }
+
+    /// Runs one strict capture in a fresh process: this test executable,
+    /// restricted to the test `test_fn`, with working directory `cwd`.
+    ///
+    /// A separate process is needed where the test depends on the working
+    /// directory (which is process-wide) or where the capture is expected
+    /// to end the process.
+    fn run_capture_in_child(
+        test_fn: &str,
+        fx: &GuardFixture,
+        cwd: &Path,
+        args: &[String],
+    ) -> ChildCapture {
+        let spec_path = fx.root.join("child.spec");
+        let _ = fs::remove_file(format!("{}.outcome", spec_path.display()));
+        let _ = fs::remove_file(format!("{}.started", spec_path.display()));
+        fs::write(
+            &spec_path,
+            format!("{}\n{}", fx.capture_dir().display(), args.join("\n")),
+        )
+        .expect("write child spec");
+        let exe = std::env::current_exe().expect("test executable path");
+        let output = Command::new(exe)
+            .current_dir(cwd)
+            .arg("--exact")
+            .arg(format!("{TEST_PATH}{test_fn}"))
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(CHILD_SPEC_ENV, &spec_path)
+            .output()
+            .expect("spawn child test process");
+        let outcome = fs::read_to_string(format!("{}.outcome", spec_path.display()))
+            .ok()
+            .map(|text| {
+                let mut parts = text.splitn(3, '\n');
+                let code: i32 = parts.next().unwrap().parse().expect("child exit code");
+                let published: bool = parts.next().unwrap().parse().expect("child published");
+                (code, published, parts.next().unwrap_or("").to_owned())
+            });
+        ChildCapture {
+            status: output.status,
+            started: Path::new(&format!("{}.started", spec_path.display())).exists(),
+            outcome,
+        }
+    }
+
+    #[test]
+    fn guard_publishes_clean_crates_and_their_positive_controls() {
+        // Every construct here resembles one the guard refuses and must
+        // not be refused itself.
+        let report = expect_published(
+            "guard_clean",
+            r##"#![allow(dead_code, unused_macros)]
+use core::fmt::Debug;
+use core::ptr::NonNull;
+
+pub const fn add(a: u32, b: u32) -> u32 {
+    a + b
+}
+pub const SUM: u32 = add(1, 2);
+
+// A `static` initializer may refer to another static.
+pub static TABLE: [u32; 2] = [SUM, add(3, 4)];
+pub static TABLE_REF: &[u32; 2] = &TABLE;
+pub static NESTED_REF: &&[u32; 2] = &TABLE_REF;
+
+// A `#[track_caller]` helper of `core` may be called.
+pub const UNWRAPPED: u32 = Some(7u32).unwrap();
+pub const EXPECTED: u32 = Some(8u32).expect("present");
+
+// `is_null` uses the pointer-comparison intrinsic inside `core`.
+pub const NULLNESS: bool = core::ptr::null::<u8>().is_null();
+
+// A `#[track_caller]` function that only runs at run time.
+#[track_caller]
+pub fn runtime_only_tracked(x: Option<u32>) -> u32 {
+    x.unwrap()
+}
+pub fn runtime_user() -> u32 {
+    runtime_only_tracked(Some(SUM))
+}
+
+// A user macro that shares its name with a refused built-in.
+macro_rules! line {
+    () => {
+        7u32
+    };
+}
+pub const USER_LINE: u32 = line!();
+
+// A trait constant without a body, referenced from other constants and
+// from an inline constant of a generic function (the shape of
+// `zerocopy`'s `KnownLayout::LAYOUT`).
+pub trait HasLayout {
+    const LAYOUT: usize;
+}
+impl HasLayout for u8 {
+    const LAYOUT: usize = 1;
+}
+pub const fn layout_of<T: HasLayout>() -> usize {
+    T::LAYOUT
+}
+pub const U8_LAYOUT: usize = layout_of::<u8>();
+pub fn generic_user<T: HasLayout>() -> usize {
+    const { T::LAYOUT + 1 }
+}
+
+// Unsizing that needs no vtable: array to slice, behind a reference,
+// behind `NonNull`, and with trait objects as mere elements.
+pub const SLICE: &[u8] = &[1, 2, 3];
+pub const fn widen_slice(p: NonNull<[u8; 4]>) -> NonNull<[u8]> {
+    p
+}
+pub const fn slice_of_dyn(
+    x: &'static [&'static (dyn Debug + Sync); 1],
+) -> &'static [&'static (dyn Debug + Sync)] {
+    x
+}
+
+// A promoted constant in an ordinary function.
+pub fn promoted() -> &'static u32 {
+    &41
+}
+"##,
+            &[],
+        );
+        assert!(report.env_deps.is_empty());
+        assert!(report.file_deps.is_empty());
+        assert!(report.proc_macros.is_empty());
+        assert!(report.hook_hits.eval_to_allocation_raw > 0);
+        assert!(report.hook_hits.mir_for_ctfe_local > 0);
+        assert!(report.hook_hits.mir_drops_elaborated_and_const_checked > 0);
+    }
+
+    #[test]
+    fn guard_refuses_source_location_macros() {
+        let cases: [(&str, &str, &str); 8] = [
+            ("file", "loc_file", "pub const F: &str = file!();"),
+            ("line", "loc_line", "pub const L: u32 = line!();"),
+            ("column", "loc_column", "pub const C: u32 = column!();"),
+            (
+                "module_path",
+                "loc_module_path",
+                "pub const M: &str = module_path!();",
+            ),
+            // Invoked under another name.
+            (
+                "file",
+                "loc_alias",
+                "use core::file as here;\npub const F: &str = here!();",
+            ),
+            // Folded into a literal by `concat!` during expansion.
+            (
+                "line",
+                "loc_concat",
+                "pub const S: &str = concat!(\"line-\", line!());",
+            ),
+            // Expanded inside a user macro.
+            (
+                "column",
+                "loc_wrapped",
+                "macro_rules! wrap { () => { column!() }; }\npub const C: u32 = wrap!();",
+            ),
+            // Only used at run time: the walk covers the whole crate.
+            (
+                "line",
+                "loc_runtime",
+                "pub fn at_runtime() -> u32 { line!() }",
+            ),
+        ];
+        for (subject, unit, source) in cases {
+            expect_refusal(
+                unit,
+                source,
+                &[],
+                &[(K::AmbientSourceLocationMacro, subject)],
+            );
+        }
+    }
+
+    #[test]
+    fn guard_refuses_value_bearing_env_and_include_macros() {
+        expect_refusal(
+            "env_value",
+            &format!("pub const P: &str = env!(\"{GUARD_VAR}\");"),
+            &env_set(GUARD_VAR, "from-the-build"),
+            &[(K::AmbientEnvMacro, "env")],
+        );
+        expect_refusal(
+            "option_env_value",
+            "pub const P: Option<&str> = option_env!(\"ANNEAL_GUARD_TEST_UNSET\");",
+            &[],
+            &[(K::AmbientEnvMacro, "option_env")],
+        );
+
+        // The three `include` macros read a file inside the crate
+        // directory, so only the macro itself is refused.
+        let fx = GuardFixture::new("include_str");
+        fx.write("crate/data.txt", "payload");
+        let outcome = fx.capture(
+            "include_str",
+            "pub const D: &str = include_str!(\"data.txt\");",
+            &[],
+        );
+        assert_refused(
+            &fx,
+            "include_str",
+            &outcome,
+            &[(K::AmbientFsMacro, "include_str")],
+        );
+        assert_kinds("include_str", guard_report(&outcome), &[K::AmbientFsMacro]);
+        assert_eq!(guard_report(&outcome).file_deps.len(), 1);
+        assert!(guard_report(&outcome).file_deps[0].ends_with("data.txt"));
+
+        let fx = GuardFixture::new("include_bytes");
+        fx.write("crate/data.bin", "payload");
+        let outcome = fx.capture(
+            "include_bytes",
+            "pub const D: &[u8] = include_bytes!(\"data.bin\");",
+            &[],
+        );
+        assert_refused(
+            &fx,
+            "include_bytes",
+            &outcome,
+            &[(K::AmbientFsMacro, "include_bytes")],
+        );
+        assert_kinds(
+            "include_bytes",
+            guard_report(&outcome),
+            &[K::AmbientFsMacro],
+        );
+
+        let fx = GuardFixture::new("include_source");
+        fx.write("crate/part.rs", "pub const PART: u32 = 1;");
+        let outcome = fx.capture("include_source", "include!(\"part.rs\");", &[]);
+        assert_refused(
+            &fx,
+            "include_source",
+            &outcome,
+            &[(K::AmbientFsMacro, "include")],
+        );
+        assert_kinds(
+            "include_source",
+            guard_report(&outcome),
+            &[K::AmbientFsMacro],
+        );
+    }
+
+    #[test]
+    fn guard_admits_only_verified_doc_only_env() {
+        let with_var = env_set(GUARD_VAR, "1.2.3");
+
+        // Documentation attributes written in the source: at crate level,
+        // on items, behind `cfg_attr`, and next to a `diagnostic`
+        // attribute, as in `zerocopy`.
+        let report = expect_published(
+            "doc_only_env",
+            &format!(
+                r##"#![doc = concat!("crate docs for ", env!("{GUARD_VAR}"))]
+
+#[doc = concat!("[docs]: https://example.invalid/", env!("{GUARD_VAR}"), "/x")]
+pub fn documented() {{}}
+
+/// Plain text first.
+#[doc = env!("{GUARD_VAR}")]
+pub struct Documented;
+
+#[cfg_attr(feature = "never", doc = "[derive]: other")]
+#[cfg_attr(
+    not(feature = "never"),
+    doc = concat!("[derive]: https://example.invalid/", env!("{GUARD_VAR}"), "/derive.html"),
+)]
+#[diagnostic::on_unimplemented(note = "use the derive")]
+pub trait DocumentedTrait {{
+    #[doc = concat!("method docs ", env!("{GUARD_VAR}"))]
+    fn method(&self);
+}}
+"##
+            ),
+            &with_var,
+        );
+        assert_eq!(report.env_deps, [GUARD_VAR]);
+        assert_eq!(report.doc_only_env_vars, [GUARD_VAR]);
+
+        // The same text reaches a constant as well: refused.
+        let refused: [(&str, String); 7] = [
+            // The invocation reaches the attribute through a user macro.
+            (
+                "doc_env_through_macro",
+                format!(
+                    r##"macro_rules! forward {{
+    ($e:expr) => {{
+        $e
+    }};
+}}
+#[doc = forward!(env!("{GUARD_VAR}"))]
+pub fn documented() {{}}
+"##
+                ),
+            ),
+            // The whole attribute is the input of a user macro, which here
+            // only passes it on.
+            (
+                "doc_env_inside_macro_input",
+                format!(
+                    r##"macro_rules! pass {{
+    ($($t:tt)*) => {{
+        $($t)*
+    }};
+}}
+pass! {{
+    #[doc = env!("{GUARD_VAR}")]
+    pub fn documented() {{}}
+}}
+"##
+                ),
+            ),
+            // A macro that pastes its argument twice.
+            (
+                "doc_env_dup",
+                format!(
+                    r##"macro_rules! dup {{
+    ($e:expr) => {{
+        #[doc = $e]
+        pub const LEAK: &str = $e;
+    }};
+}}
+dup!(env!("{GUARD_VAR}"));
+"##
+                ),
+            ),
+            // A macro that re-emits the documentation attribute it was
+            // given and pastes the expression elsewhere too.
+            (
+                "doc_env_tt_steal",
+                format!(
+                    r##"macro_rules! tt_steal {{
+    (#[doc = $e:expr] $i:item) => {{
+        #[doc = $e]
+        $i
+        pub const LEAK: &str = $e;
+    }};
+}}
+tt_steal!(
+    #[doc = env!("{GUARD_VAR}")]
+    pub fn documented() {{}}
+);
+"##
+                ),
+            ),
+            // A documentation string that the capture itself interprets.
+            (
+                "doc_env_marker",
+                format!(
+                    r##"#[doc = concat!("\u{{200b}}anneal::type_invariant=", env!("{GUARD_VAR}"))]
+pub fn marker() -> bool {{
+    true
+}}
+"##
+                ),
+            ),
+            // A form whose variable name the guard does not read back.
+            (
+                "doc_env_message",
+                format!(
+                    r##"#[doc = env!("{GUARD_VAR}", "custom message")]
+pub fn documented() {{}}
+"##
+                ),
+            ),
+            // In documentation and, separately, in a constant.
+            (
+                "doc_env_and_value",
+                format!(
+                    r##"#[doc = env!("{GUARD_VAR}")]
+pub fn documented() {{}}
+pub const LEAK: &str = env!("{GUARD_VAR}");
+"##
+                ),
+            ),
+        ];
+        for (unit, source) in &refused {
+            expect_refusal(unit, source, &with_var, &[(K::AmbientEnvMacro, "env")]);
+        }
+
+        // A documentation-only use of one variable does not excuse a
+        // value-bearing use of another.
+        let fx = GuardFixture::new("doc_env_other_var");
+        let mut extra = with_var.clone();
+        extra.extend(strings(&["--env-set", "ANNEAL_GUARD_TEST_OTHER=x"]));
+        let outcome = fx.capture(
+            "doc_env_other_var",
+            &format!(
+                r##"#[doc = env!("{GUARD_VAR}")]
+pub fn documented() {{}}
+pub const LEAK: &str = env!("ANNEAL_GUARD_TEST_OTHER");
+"##
+            ),
+            &extra,
+        );
+        assert_refused(
+            &fx,
+            "doc_env_other_var",
+            &outcome,
+            &[(K::AmbientEnvMacro, "env")],
+        );
+        let report = guard_report(&outcome);
+        assert_kinds("doc_env_other_var", report, &[K::AmbientEnvMacro]);
+        assert_eq!(report.doc_only_env_vars, [GUARD_VAR]);
+        assert_eq!(report.env_deps, ["ANNEAL_GUARD_TEST_OTHER", GUARD_VAR]);
+        assert_eq!(report.violations.len(), 1);
+        assert!(
+            report.violations[0]
+                .message
+                .contains("ANNEAL_GUARD_TEST_OTHER")
+        );
+    }
+
+    /// A procedural-macro crate with one macro of each kind, one that
+    /// reads the environment through `proc_macro::tracked`, and one that
+    /// ends the process.
+    const PROC_MACRO_DEP: &str = r##"#![feature(proc_macro_tracked_env)]
+extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn ambient_value(_input: TokenStream) -> TokenStream {
+    "42u32".parse().unwrap()
+}
+
+#[proc_macro]
+pub fn nop(_input: TokenStream) -> TokenStream {
+    TokenStream::new()
+}
+
+#[proc_macro_derive(Stamp)]
+pub fn stamp(_input: TokenStream) -> TokenStream {
+    TokenStream::new()
+}
+
+#[proc_macro_attribute]
+pub fn passthrough(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    item
+}
+
+#[proc_macro]
+pub fn read_tracked(_input: TokenStream) -> TokenStream {
+    let value = proc_macro::tracked::env_var("ANNEAL_GUARD_TEST_TRACKED").unwrap_or_default();
+    format!("{value:?}").parse().unwrap()
+}
+
+#[proc_macro]
+pub fn exit_now(_input: TokenStream) -> TokenStream {
+    std::process::exit(0)
+}
+"##;
+
+    #[test]
+    fn guard_refuses_procedural_macros_and_attributes_their_env_reads() {
+        let fx = GuardFixture::new("proc_macros");
+        let dep = fx.build_dep("ctfe_dep", "proc-macro", PROC_MACRO_DEP, &[]);
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+
+        // Function-like, derive, and attribute macros, including ones
+        // whose output is empty or unchanged.
+        let outcome = fx.capture(
+            "proc_macros",
+            r##"pub const V: u32 = ctfe_dep::ambient_value!();
+ctfe_dep::nop!();
+#[derive(ctfe_dep::Stamp)]
+pub struct Stamped;
+#[ctfe_dep::passthrough]
+pub fn passed_through() {}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "proc_macros",
+            &outcome,
+            &[
+                (K::AmbientProcMacro, "ctfe_dep::ambient_value"),
+                (K::AmbientProcMacro, "ctfe_dep::nop"),
+                (K::AmbientProcMacro, "ctfe_dep::Stamp"),
+                (K::AmbientProcMacro, "ctfe_dep::passthrough"),
+            ],
+        );
+        let report = guard_report(&outcome);
+        assert_kinds("proc_macros", report, &[K::AmbientProcMacro]);
+        assert_eq!(
+            report.proc_macros,
+            [
+                "ctfe_dep::Stamp",
+                "ctfe_dep::ambient_value",
+                "ctfe_dep::nop",
+                "ctfe_dep::passthrough"
+            ]
+        );
+
+        // A procedural macro reads one variable through the tracked API
+        // while a documentation-only `env!` reads another. The
+        // documentation-only use accounts for its own variable only.
+        let mut extra = externs.clone();
+        extra.extend(env_set(GUARD_VAR, "doc"));
+        extra.extend(strings(&["--env-set", "ANNEAL_GUARD_TEST_TRACKED=tracked"]));
+        let source = format!(
+            r##"#![doc = env!("{GUARD_VAR}")]
+pub const T: &str = ctfe_dep::read_tracked!();
+"##
+        );
+        let outcome = fx.capture("proc_macro_env", &source, &extra);
+        assert_refused(
+            &fx,
+            "proc_macro_env",
+            &outcome,
+            &[
+                (K::AmbientProcMacro, "ctfe_dep::read_tracked"),
+                (K::AmbientEnvDepUnattributed, "ANNEAL_GUARD_TEST_TRACKED"),
+            ],
+        );
+        let report = guard_report(&outcome);
+        assert_kinds(
+            "proc_macro_env",
+            report,
+            &[K::AmbientProcMacro, K::AmbientEnvDepUnattributed],
+        );
+        assert_eq!(report.env_deps, ["ANNEAL_GUARD_TEST_TRACKED", GUARD_VAR]);
+        assert_eq!(report.doc_only_env_vars, [GUARD_VAR]);
+        assert!(!report.has(K::AmbientEnvDepUnattributed, GUARD_VAR));
+
+        // With procedural macros tolerated (audit only), the unattributed
+        // read alone still refuses the crate, and nothing is published.
+        let lenient = CtfeGuardConfig {
+            reject_proc_macros: false,
+            ..CtfeGuardConfig::strict()
+        };
+        let outcome = fx.capture_with("proc_macro_env", &source, &extra, lenient);
+        assert_refused(
+            &fx,
+            "proc_macro_env",
+            &outcome,
+            &[(K::AmbientEnvDepUnattributed, "ANNEAL_GUARD_TEST_TRACKED")],
+        );
+        let report = guard_report(&outcome);
+        assert_kinds("proc_macro_env", report, &[K::AmbientEnvDepUnattributed]);
+        assert_eq!(report.proc_macros, ["ctfe_dep::read_tracked"]);
+
+        // A clean crate under a configuration weaker than the strict one
+        // is audited but never published.
+        let outcome = fx.capture_with(
+            "proc_macro_tolerated",
+            "pub const V: u32 = ctfe_dep::ambient_value!();",
+            &externs,
+            lenient,
+        );
+        let report = guard_report(&outcome);
+        assert!(report.is_clean(), "{:#?}", report.violations);
+        assert_eq!(report.proc_macros, ["ctfe_dep::ambient_value"]);
+        assert_eq!(outcome.exit_code, 0);
+        assert!(!outcome.manifest_published);
+        assert!(!fx.manifest_path("proc_macro_tolerated").exists());
+        assert!(fx.lean_files("proc_macro_tolerated").is_empty());
+    }
+
+    #[test]
+    fn guard_dep_records_stand_alone_when_the_expansion_walk_is_off() {
+        // Control for the second detector: with the walk switched off no
+        // macro is classified, and the compiler's dependency records
+        // alone must still refuse the crate.
+        let no_walk = CtfeGuardConfig {
+            scan_macro_expansions: false,
+            ..CtfeGuardConfig::strict()
+        };
+
+        let fx = GuardFixture::new("no_walk_env");
+        let outcome = fx.capture_with(
+            "no_walk_env",
+            &format!("pub const P: &str = env!(\"{GUARD_VAR}\");"),
+            &env_set(GUARD_VAR, "v"),
+            no_walk,
+        );
+        assert_refused(
+            &fx,
+            "no_walk_env",
+            &outcome,
+            &[(K::AmbientEnvDepUnattributed, GUARD_VAR)],
+        );
+        assert_kinds(
+            "no_walk_env",
+            guard_report(&outcome),
+            &[K::AmbientEnvDepUnattributed],
+        );
+
+        // Even a documentation-only use is unattributed without the walk.
+        let fx = GuardFixture::new("no_walk_doc_env");
+        let outcome = fx.capture_with(
+            "no_walk_doc_env",
+            &format!("#![doc = env!(\"{GUARD_VAR}\")]"),
+            &env_set(GUARD_VAR, "v"),
+            no_walk,
+        );
+        assert_refused(
+            &fx,
+            "no_walk_doc_env",
+            &outcome,
+            &[(K::AmbientEnvDepUnattributed, GUARD_VAR)],
+        );
+
+        let fx = GuardFixture::new("no_walk_file");
+        fx.write("crate/data.txt", "payload");
+        let outcome = fx.capture_with(
+            "no_walk_file",
+            "pub const D: &str = include_str!(\"data.txt\");",
+            &[],
+            no_walk,
+        );
+        assert_refused(
+            &fx,
+            "no_walk_file",
+            &outcome,
+            &[(K::AmbientFileDepUnattributed, "data.txt")],
+        );
+        assert_kinds(
+            "no_walk_file",
+            guard_report(&outcome),
+            &[K::AmbientFileDepUnattributed],
+        );
+    }
+
+    #[test]
+    fn guard_leaves_no_manifest_when_a_proc_macro_exits_the_process() {
+        if run_child_capture_if_requested() {
+            return;
+        }
+        let fx = GuardFixture::new("proc_macro_exit");
+        let dep = fx.build_dep("ctfe_dep", "proc-macro", PROC_MACRO_DEP, &[]);
+        let root_file = fx.write(
+            "crate/lib.rs",
+            "pub const F: &str = file!();\nctfe_dep::exit_now!();\n",
+        );
+        // A manifest left by an earlier, successful run of the same unit.
+        let stale = fx.manifest_path("exiting");
+        fx.write(
+            "capture/exiting/UnitCaptureManifest.json",
+            "{\"stale\": true}",
+        );
+        assert!(stale.exists());
+
+        let mut extra = GuardFixture::extern_arg("ctfe_dep", &dep);
+        extra.extend(strings(&["--sysroot", &test_sysroot()]));
+        let args = fx.capture_args("exiting", &root_file.to_string_lossy(), &extra);
+        let child = run_capture_in_child(
+            "guard_leaves_no_manifest_when_a_proc_macro_exits_the_process",
+            &fx,
+            &fx.root,
+            &args,
+        );
+
+        // The macro ended the process with status 0 before the capture
+        // could return: the exit status says "success", the manifest says
+        // otherwise.
+        assert!(child.started, "the child must have started the capture");
+        assert_eq!(child.status.code(), Some(0), "child status");
+        assert!(
+            child.outcome.is_none(),
+            "the capture must not have returned"
+        );
+        assert!(!stale.exists(), "the stale manifest must be gone");
+        assert!(fx.lean_files("exiting").is_empty());
+    }
+
+    #[test]
+    fn guard_refuses_source_files_outside_the_crate_directory() {
+        // `#[path]` out of the crate directory, next to one that stays
+        // inside.
+        let fx = GuardFixture::new("path_attr");
+        fx.write("outside/leak.rs", "pub const LEAK: u32 = 1;");
+        fx.write("crate/inner/ok.rs", "pub const OK: u32 = 2;");
+        let outcome = fx.capture(
+            "path_attr",
+            r##"#[path = "../outside/leak.rs"]
+pub mod leak;
+#[path = "inner/ok.rs"]
+pub mod ok;
+"##,
+            &[],
+        );
+        assert_refused(
+            &fx,
+            "path_attr",
+            &outcome,
+            &[(K::AmbientFsSourceOutsideCrateDir, "outside/leak.rs")],
+        );
+        let report = guard_report(&outcome);
+        assert_kinds("path_attr", report, &[K::AmbientFsSourceOutsideCrateDir]);
+        assert_eq!(report.violations.len(), 1, "{:#?}", report.violations);
+
+        // The same module inside the crate directory is fine.
+        let fx = GuardFixture::new("path_attr_inside");
+        fx.write("crate/inner/ok.rs", "pub const OK: u32 = 2;");
+        fx.write("crate/sibling.rs", "pub const SIBLING: u32 = 3;");
+        let outcome = fx.capture(
+            "path_attr_inside",
+            "#[path = \"inner/ok.rs\"]\npub mod ok;\npub mod sibling;\n",
+            &[],
+        );
+        assert_published(&fx, "path_attr_inside", &outcome);
+
+        // A module file that is a symbolic link out of the crate
+        // directory, and a `#[path]` through a linked directory.
+        #[cfg(unix)]
+        {
+            let fx = GuardFixture::new("path_symlink");
+            fx.write("outside/leak.rs", "pub const LEAK: u32 = 1;");
+            std::os::unix::fs::symlink(
+                fx.root.join("outside/leak.rs"),
+                fx.root.join("crate/sym_link.rs"),
+            )
+            .expect("create file symlink");
+            std::os::unix::fs::symlink(fx.root.join("outside"), fx.root.join("crate/link_dir"))
+                .expect("create directory symlink");
+            let outcome = fx.capture(
+                "path_symlink",
+                r##"pub mod sym_link;
+#[path = "link_dir/leak.rs"]
+pub mod via_dir;
+"##,
+                &[],
+            );
+            assert_refused(
+                &fx,
+                "path_symlink",
+                &outcome,
+                &[
+                    (K::AmbientFsSourceOutsideCrateDir, "sym_link.rs"),
+                    (K::AmbientFsSourceOutsideCrateDir, "link_dir/leak.rs"),
+                ],
+            );
+            assert_kinds(
+                "path_symlink",
+                guard_report(&outcome),
+                &[K::AmbientFsSourceOutsideCrateDir],
+            );
+        }
+
+        // A data file outside the crate directory is reported both as a
+        // refused macro and by location.
+        let fx = GuardFixture::new("include_outside");
+        fx.write("outside/data.txt", "payload");
+        let outcome = fx.capture(
+            "include_outside",
+            "pub const D: &str = include_str!(\"../outside/data.txt\");",
+            &[],
+        );
+        assert_refused(
+            &fx,
+            "include_outside",
+            &outcome,
+            &[
+                (K::AmbientFsMacro, "include_str"),
+                (K::AmbientFsSourceOutsideCrateDir, "outside/data.txt"),
+            ],
+        );
+    }
+
+    #[test]
+    fn guard_resolves_a_bare_relative_crate_root() {
+        if run_child_capture_if_requested() {
+            return;
+        }
+        // The crate root is given as `lib.rs`, relative to the working
+        // directory. Its parent is the empty path, which must be read as
+        // the working directory, not as a prefix of every path.
+        let sysroot = test_sysroot();
+        let relative_args = |fx: &GuardFixture, crate_name: &str| {
+            fx.capture_args(crate_name, "lib.rs", &strings(&["--sysroot", &sysroot]))
+        };
+
+        let fx = GuardFixture::new("relative_root");
+        fx.write("outside/leak.rs", "pub const LEAK: u32 = 1;");
+        fx.write("crate/inner/ok.rs", "pub const OK: u32 = 2;");
+        fx.write(
+            "crate/lib.rs",
+            r##"#[path = "../outside/leak.rs"]
+pub mod leak;
+#[path = "inner/ok.rs"]
+pub mod ok;
+"##,
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                fx.root.join("outside/leak.rs"),
+                fx.root.join("crate/sym_link.rs"),
+            )
+            .expect("create file symlink");
+            let mut root = fs::read_to_string(fx.root.join("crate/lib.rs")).unwrap();
+            root.push_str("pub mod sym_link;\n");
+            fs::write(fx.root.join("crate/lib.rs"), root).unwrap();
+        }
+        let child = run_capture_in_child(
+            "guard_resolves_a_bare_relative_crate_root",
+            &fx,
+            &fx.root.join("crate"),
+            &relative_args(&fx, "relative_root"),
+        );
+        assert!(child.started);
+        let (code, published, json) = child.outcome.expect("child capture outcome");
+        assert_ne!(code, 0);
+        assert!(!published);
+        assert!(
+            json.contains("\"kind\": \"ambient_fs_source_outside_crate_dir\""),
+            "{json}"
+        );
+        assert!(json.contains("outside/leak.rs"), "{json}");
+        #[cfg(unix)]
+        assert!(json.contains("sym_link.rs"), "{json}");
+        assert!(!json.contains("inner/ok.rs"), "{json}");
+        assert!(
+            !json.contains("ambient_fs_crate_root_unresolvable"),
+            "{json}"
+        );
+        assert!(!fx.manifest_path("relative_root").exists());
+
+        // Control: a relative root whose modules stay inside is published.
+        let fx = GuardFixture::new("relative_root_clean");
+        fx.write("crate/inner/ok.rs", "pub const OK: u32 = 2;");
+        fx.write("crate/lib.rs", "#[path = \"inner/ok.rs\"]\npub mod ok;\n");
+        let child = run_capture_in_child(
+            "guard_resolves_a_bare_relative_crate_root",
+            &fx,
+            &fx.root.join("crate"),
+            &relative_args(&fx, "relative_root_clean"),
+        );
+        let (code, published, json) = child.outcome.expect("child capture outcome");
+        assert_eq!(code, 0, "{json}");
+        assert!(published, "{json}");
+        assert!(json.contains("\"violations\": []"), "{json}");
+        assert!(fx.manifest_path("relative_root_clean").exists());
+    }
+
+    #[test]
+    fn guard_refuses_real_files_when_the_root_is_not_a_file() {
+        // The crate root is handed to the compiler as a string, as when it
+        // reads a crate from standard input. No directory belongs to such
+        // a crate, so every file it loads is outside it.
+        let fx = GuardFixture::new("string_root");
+        let leak = fx.write("outside/leak.rs", "pub const LEAK: u32 = 1;");
+        let placeholder = fx.write("crate/placeholder.rs", "");
+        let args = fx.capture_args("string_root", &placeholder.to_string_lossy(), &[]);
+        let source = format!("#[path = \"{}\"]\npub mod leak;\n", leak.display());
+        let outcome = run_capture_from_source_string_for_test(
+            &args,
+            fx.capture_dir(),
+            &source,
+            CtfeGuardConfig::strict(),
+        );
+        assert_refused(
+            &fx,
+            "string_root",
+            &outcome,
+            &[(K::AmbientFsSourceOutsideCrateDir, "outside/leak.rs")],
+        );
+        assert_kinds(
+            "string_root",
+            guard_report(&outcome),
+            &[K::AmbientFsSourceOutsideCrateDir],
+        );
+
+        // Control: the same root without a module file loads no file.
+        let fx = GuardFixture::new("string_root_clean");
+        let placeholder = fx.write("crate/placeholder.rs", "");
+        let args = fx.capture_args("string_root_clean", &placeholder.to_string_lossy(), &[]);
+        let outcome = run_capture_from_source_string_for_test(
+            &args,
+            fx.capture_dir(),
+            "pub const fn id(x: u32) -> u32 { x }\npub const ONE: u32 = id(1);\n",
+            CtfeGuardConfig::strict(),
+        );
+        let report = guard_report(&outcome);
+        assert!(report.is_clean(), "{:#?}", report.violations);
+    }
+
+    #[test]
+    fn guard_refuses_caller_locations_in_constants() {
+        // `Location::caller()` directly in a constant.
+        expect_refusal(
+            "loc_direct",
+            "pub const LINE: u32 = core::panic::Location::caller().line();",
+            &[],
+            &[
+                (K::CtfeCallerLocation, ":"),
+                (K::CtfeForbiddenIntrinsic, "caller_location"),
+                (K::CtfePanicLocationType, "Location"),
+                (K::CtfeTrackCaller, "caller"),
+            ],
+        );
+
+        // Through a `#[track_caller] const fn` called from a constant.
+        expect_refusal(
+            "loc_tracked_fn",
+            r##"#[track_caller]
+pub const fn tracked_line() -> u32 {
+    core::panic::Location::caller().line()
+}
+pub const LINE: u32 = tracked_line();
+"##,
+            &[],
+            &[
+                (K::CtfeTrackCaller, "tracked_line"),
+                (K::CtfeCallerLocation, ":"),
+                (K::CtfeForbiddenIntrinsic, "caller_location"),
+                (K::CtfePanicLocationType, "Location"),
+            ],
+        );
+
+        // A `#[track_caller] const fn` in an array length: evaluated by
+        // the type system, not by a `const` item.
+        expect_refusal(
+            "loc_array_len",
+            r##"#[track_caller]
+pub const fn tracked_len(n: usize) -> usize {
+    n
+}
+pub struct Sized4 {
+    pub bytes: [u8; tracked_len(4)],
+}
+"##,
+            &[],
+            &[(K::CtfeTrackCaller, "tracked_len")],
+        );
+    }
+
+    #[test]
+    fn guard_refuses_track_caller_function_pointers() {
+        // In an evaluated constant: the value holds the pointer.
+        expect_refusal(
+            "fn_ptr_const",
+            r##"#[track_caller]
+pub fn tracked() -> u32 {
+    1
+}
+pub const P: fn() -> u32 = tracked;
+"##,
+            &[],
+            &[
+                (K::CtfeFnPtrTrackCaller, "tracked"),
+                (K::CtfeTrackCaller, "tracked"),
+            ],
+        );
+
+        // In an inline constant of a generic function, which nothing
+        // evaluates in this crate, and for a `core` helper that may be
+        // called directly but not turned into a pointer.
+        expect_refusal(
+            "fn_ptr_generic_core",
+            r##"pub fn unwrapper<T>() -> fn(Option<T>) -> T {
+    const { Option::<T>::unwrap }
+}
+"##,
+            &[],
+            &[(K::CtfeFnPtrTrackCaller, "unwrap")],
+        );
+    }
+
+    #[test]
+    fn guard_refuses_static_references_outside_static_initializers() {
+        expect_refusal(
+            "static_by_ref",
+            "pub static SECRET: u32 = 7;\npub const BY_REF: &u32 = &SECRET;\n",
+            &[],
+            &[(K::CtfeStaticRef, "SECRET")],
+        );
+        expect_refusal(
+            "static_through_fn",
+            r##"pub static SECRET: u32 = 7;
+pub const fn address() -> &'static u32 {
+    &SECRET
+}
+pub const THROUGH_FN: &u32 = address();
+"##,
+            &[],
+            &[(K::CtfeStaticRef, "SECRET")],
+        );
+
+        // A function called by a `static` initializer is not itself a
+        // `static` initializer: the permission does not extend to it,
+        // even though a static is all that ever evaluates it.
+        expect_refusal(
+            "static_fn_called_by_static",
+            r##"pub static A: u32 = 1;
+pub const fn address_of_a() -> &'static u32 {
+    &A
+}
+pub static B: &u32 = address_of_a();
+"##,
+            &[],
+            &[(K::CtfeStaticRef, "A")],
+        );
+
+        // Reading a static's value while evaluating a constant.
+        let fx = GuardFixture::new("static_by_value");
+        let outcome = fx.capture(
+            "static_by_value",
+            "pub const BY_VALUE: u32 = SECRET;\npub static SECRET: u32 = 7;\n",
+            &[],
+        );
+        assert_refused(
+            &fx,
+            "static_by_value",
+            &outcome,
+            &[(K::CtfeStaticRef, "SECRET")],
+        );
+        let kinds: BTreeSet<K> = guard_report(&outcome).kinds().into_iter().collect();
+        assert!(
+            kinds.is_subset(&BTreeSet::from([K::CtfeStaticRef, K::CtfeStaticRead])),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn guard_refuses_const_eval_select_and_type_identity() {
+        // A direct call of `const_eval_select`, which `rustc` rewrites
+        // away before the compile-time MIR exists.
+        let select = r##"#![feature(core_intrinsics, const_eval_select)]
+#![allow(internal_features)]
+const fn at_compile_time() -> u32 {
+    1
+}
+fn at_run_time() -> u32 {
+    2
+}
+pub const fn select() -> u32 {
+    core::intrinsics::const_eval_select((), at_compile_time, at_run_time)
+}
+"##;
+        expect_refusal(
+            "select_evaluated",
+            &format!("{select}pub const X: u32 = select();\n"),
+            &[],
+            &[(K::CtfeForbiddenIntrinsic, "const_eval_select")],
+        );
+        // Also when nothing in the crate evaluates the function.
+        expect_refusal(
+            "select_uncalled",
+            select,
+            &[],
+            &[(K::CtfeForbiddenIntrinsic, "const_eval_select")],
+        );
+
+        // Type identity in an inline constant of a generic function.
+        expect_refusal(
+            "type_id_generic",
+            r##"use core::any::TypeId;
+pub fn id_of<T: 'static>() -> TypeId {
+    const { TypeId::of::<T>() }
+}
+"##,
+            &[],
+            &[(K::CtfeForbiddenIntrinsic, "type_id")],
+        );
+
+        // Type names.
+        expect_refusal(
+            "type_name_const",
+            r##"#![feature(const_type_name)]
+pub const NAME: &str = core::any::type_name::<u32>();
+"##,
+            &[],
+            &[(K::CtfeForbiddenIntrinsic, "type_name")],
+        );
+    }
+
+    #[test]
+    fn guard_refuses_vtable_unsizing_through_every_pointer_wrapper() {
+        // An evaluated constant: both the coercion and the vtable in the
+        // value are found.
+        expect_refusal(
+            "vtable_const",
+            "pub const V: &(dyn core::fmt::Debug + Sync) = &0u8;",
+            &[],
+            &[(K::CtfeVtableUnsize, "dyn"), (K::CtfeVtableAlloc, "u8")],
+        );
+
+        // Unevaluated, in a generic function.
+        expect_refusal(
+            "vtable_generic",
+            r##"use core::fmt::Debug;
+pub fn widen<T>() -> &'static (dyn Debug + Sync) {
+    const { &0u8 as &(dyn Debug + Sync) }
+}
+"##,
+            &[],
+            &[(K::CtfeVtableUnsize, "dyn")],
+        );
+
+        // Behind `NonNull`, whose pointer field is a pattern type on this
+        // toolchain.
+        expect_refusal(
+            "vtable_nonnull",
+            r##"use core::fmt::Debug;
+use core::ptr::NonNull;
+pub const fn widen(p: NonNull<u8>) -> NonNull<dyn Debug> {
+    p
+}
+"##,
+            &[],
+            &[(K::CtfeVtableUnsize, "dyn")],
+        );
+
+        // Behind a smart pointer whose last field is `PhantomData`.
+        expect_refusal(
+            "vtable_phantom",
+            r##"#![feature(coerce_unsized, unsize)]
+use core::fmt::Debug;
+use core::marker::{PhantomData, Unsize};
+use core::ops::CoerceUnsized;
+pub struct Thin<T: ?Sized> {
+    ptr: *const T,
+    _marker: PhantomData<T>,
+}
+impl<T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<Thin<U>> for Thin<T> {}
+pub const fn widen(p: Thin<u8>) -> Thin<dyn Debug> {
+    p
+}
+"##,
+            &[],
+            &[(K::CtfeVtableUnsize, "dyn")],
+        );
+    }
+
+    #[test]
+    fn guard_refuses_type_const_and_pointer_comparison_api() {
+        expect_refusal(
+            "type_const",
+            r##"#![feature(min_generic_const_args)]
+#![allow(incomplete_features)]
+pub type const TC: usize = 4;
+"##,
+            &[],
+            &[(K::CtfeTypeConst, "TC")],
+        );
+
+        // The comparison functions that expose "unknown" at compile time.
+        expect_refusal(
+            "guaranteed_eq",
+            r##"#![feature(const_raw_ptr_comparison)]
+pub const fn same(a: *const u8, b: *const u8) -> bool {
+    matches!(a.guaranteed_eq(b), Some(true))
+}
+"##,
+            &[],
+            &[(K::CtfeForbiddenIntrinsic, "ptr_guaranteed_cmp")],
+        );
+        expect_refusal(
+            "guaranteed_ne_mut",
+            r##"#![feature(const_raw_ptr_comparison)]
+pub const fn differ(a: *mut u8, b: *mut u8) -> bool {
+    a.guaranteed_ne(b).is_none()
+}
+"##,
+            &[],
+            &[(K::CtfeForbiddenIntrinsic, "ptr_guaranteed_cmp")],
+        );
+    }
+
+    #[test]
+    fn guard_audits_uncalled_const_fns_and_const_closures() {
+        // A library's `const fn`s are evaluated by the crates that use
+        // it, so they are audited where they are defined.
+        expect_refusal(
+            "uncalled_const_fn",
+            r##"use core::any::TypeId;
+pub const fn uncalled<T: 'static>() -> TypeId {
+    TypeId::of::<T>()
+}
+"##,
+            &[],
+            &[(K::CtfeForbiddenIntrinsic, "type_id")],
+        );
+        expect_refusal(
+            "uncalled_assoc_const_fn",
+            r##"use core::any::TypeId;
+pub struct Wrapper<T>(pub T);
+impl<T: 'static> Wrapper<T> {
+    pub const fn id() -> TypeId {
+        TypeId::of::<T>()
+    }
+}
+"##,
+            &[],
+            &[(K::CtfeForbiddenIntrinsic, "type_id")],
+        );
+        expect_refusal(
+            "const_closure",
+            r##"#![feature(const_closures, const_trait_impl)]
+use core::any::TypeId;
+pub fn id_of<T: 'static>() -> TypeId {
+    const {
+        let f = const || TypeId::of::<T>();
+        f()
+    }
+}
+"##,
+            &[],
+            &[(K::CtfeForbiddenIntrinsic, "type_id")],
+        );
+    }
+
+    /// A trait with a constant method, a generic caller, and an
+    /// implementation whose method is `#[track_caller]`.
+    const CONST_TRAIT_PRELUDE: &str = r##"#![feature(const_trait_impl)]
+pub const trait Tr {
+    fn f() -> u32;
+}
+pub const fn call_it<T: [const] Tr>() -> u32 {
+    T::f()
+}
+"##;
+
+    #[test]
+    fn guard_catches_track_caller_behind_trait_and_drop_dispatch() {
+        // The call site names the trait method; the implementation that
+        // runs is `#[track_caller]`.
+        let tracked_impl = "impl const Tr for u8 {\n    #[track_caller]\n    fn f() -> u32 {\n        1\n    }\n}\n";
+        expect_refusal(
+            "trait_tracked_evaluated",
+            &format!("{CONST_TRAIT_PRELUDE}{tracked_impl}pub const X: u32 = call_it::<u8>();\n"),
+            &[],
+            &[(K::CtfeTrackCaller, "Tr>::f")],
+        );
+        // Not evaluated in this crate at all.
+        expect_refusal(
+            "trait_tracked_unevaluated",
+            &format!("{CONST_TRAIT_PRELUDE}{tracked_impl}"),
+            &[],
+            &[(K::CtfeTrackCaller, "Tr>::f")],
+        );
+        // Control: the same dispatch without `#[track_caller]` is fine.
+        expect_published(
+            "trait_untracked",
+            &format!(
+                "{CONST_TRAIT_PRELUDE}impl const Tr for u8 {{\n    fn f() -> u32 {{\n        1\n    }}\n}}\npub const X: u32 = call_it::<u8>();\n"
+            ),
+            &[],
+        );
+
+        // `Drop::drop` is called by drop glue, which names no function.
+        expect_refusal(
+            "drop_tracked",
+            r##"#![feature(const_trait_impl, const_destruct)]
+pub struct Guard;
+impl const Drop for Guard {
+    #[track_caller]
+    fn drop(&mut self) {}
+}
+pub const DROPPED: () = {
+    let _guard = Guard;
+};
+"##,
+            &[],
+            &[(K::CtfeTrackCaller, "drop")],
+        );
+        // Control: a `const Drop` without `#[track_caller]`.
+        let report = expect_published(
+            "drop_untracked",
+            r##"#![feature(const_trait_impl, const_destruct)]
+pub struct Guard;
+impl const Drop for Guard {
+    fn drop(&mut self) {}
+}
+pub const DROPPED: () = {
+    let _guard = Guard;
+};
+"##,
+            &[],
+        );
+        assert!(report.hook_hits.mir_shims > 0, "drop glue is a shim");
+    }
+
+    /// An ordinary dependency exercising what a constant of the dependent
+    /// crate can reach in another crate.
+    const RLIB_DEP: &str = r##"#![feature(const_trait_impl, const_destruct)]
+use core::any::TypeId;
+
+pub const fn clean_add(a: u32, b: u32) -> u32 {
+    a + b
+}
+pub const fn promoted_ref() -> &'static u32 {
+    &5
+}
+
+#[track_caller]
+pub const fn tracked_dep() -> u32 {
+    1
+}
+#[track_caller]
+pub fn tracked_rt() -> u32 {
+    3
+}
+pub const FN_PTR: fn() -> u32 = tracked_rt;
+
+pub static DEP_STATIC: u32 = 9;
+pub const fn dep_static_address() -> &'static u32 {
+    &DEP_STATIC
+}
+
+pub const trait Tr {
+    fn f() -> u32;
+}
+impl const Tr for u8 {
+    #[track_caller]
+    fn f() -> u32 {
+        1
+    }
+}
+impl const Tr for u16 {
+    fn f() -> u32 {
+        2
+    }
+}
+
+pub struct DepDrop;
+impl const Drop for DepDrop {
+    #[track_caller]
+    fn drop(&mut self) {}
+}
+
+pub const fn generic_id<T: 'static>() -> TypeId {
+    TypeId::of::<T>()
+}
+
+pub trait HasId {
+    const ID: u32;
+}
+impl HasId for u8 {
+    const ID: u32 = tracked_dep();
+}
+"##;
+
+    #[test]
+    fn guard_follows_constants_into_dependencies() {
+        let fx = GuardFixture::new("extern_dep");
+        let dep = fx.build_dep("ctfe_dep", "rlib", RLIB_DEP, &[]);
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+        let leaf_prelude = "#![feature(const_trait_impl, const_destruct)]\n#![allow(unused_imports)]\nuse ctfe_dep::Tr;\npub const fn call_it<T: [const] Tr>() -> u32 {\n    T::f()\n}\n";
+
+        // Clean use: compile-time bodies and promoted constants of the
+        // dependency are loaded through the `extern` provider slots.
+        let outcome = fx.capture(
+            "extern_clean",
+            &format!(
+                "{leaf_prelude}pub const SUM: u32 = ctfe_dep::clean_add(1, 2);\npub const FIVE: &u32 = ctfe_dep::promoted_ref();\npub const TWO: u32 = call_it::<u16>();\n"
+            ),
+            &externs,
+        );
+        assert_published(&fx, "extern_clean", &outcome);
+        let hits = guard_report(&outcome).hook_hits;
+        assert!(hits.mir_for_ctfe_extern > 0, "{hits:?}");
+        assert!(hits.promoted_mir_extern > 0, "{hits:?}");
+
+        let cases: [(&str, &str, &[(K, &str)]); 7] = [
+            // A function of the dependency that refers to a static, called
+            // by nothing but a local `static` initializer. The initializer
+            // may refer to statics; the function it calls may not.
+            (
+                "extern_fn_called_by_static",
+                "pub static LOCAL: &u32 = ctfe_dep::dep_static_address();\n",
+                &[(K::CtfeStaticRef, "ctfe_dep::DEP_STATIC")],
+            ),
+            (
+                "extern_tracked",
+                "pub const T: u32 = ctfe_dep::tracked_dep();\n",
+                &[(K::CtfeTrackCaller, "ctfe_dep::tracked_dep")],
+            ),
+            (
+                "extern_trait_tracked",
+                "pub const X: u32 = call_it::<u8>();\n",
+                &[(K::CtfeTrackCaller, "ctfe_dep::Tr>::f")],
+            ),
+            (
+                "extern_drop_tracked",
+                "pub const DROPPED: () = {\n    let _d = ctfe_dep::DepDrop;\n};\n",
+                &[(K::CtfeTrackCaller, "DepDrop")],
+            ),
+            (
+                "extern_fn_ptr",
+                "pub fn pointer<T>() -> fn() -> u32 {\n    const { ctfe_dep::FN_PTR }\n}\n",
+                &[
+                    (K::CtfeFnPtrTrackCaller, "ctfe_dep::tracked_rt"),
+                    (K::CtfeTrackCaller, "ctfe_dep::tracked_rt"),
+                ],
+            ),
+            (
+                "extern_two_hop",
+                "pub const fn uses_dep<T: 'static>() -> core::any::TypeId {\n    ctfe_dep::generic_id::<T>()\n}\n",
+                &[(K::CtfeForbiddenIntrinsic, "type_id")],
+            ),
+            (
+                "extern_static",
+                "pub const READ: u32 = ctfe_dep::DEP_STATIC;\n",
+                &[
+                    (K::CtfeStaticRef, "ctfe_dep::DEP_STATIC"),
+                    (K::CtfeStaticRead, "ctfe_dep::DEP_STATIC"),
+                ],
+            ),
+        ];
+        for (unit, body, expected) in cases {
+            let outcome = fx.capture(unit, &format!("{leaf_prelude}{body}"), &externs);
+            assert_refused(&fx, unit, &outcome, expected);
+            let kinds: Vec<K> = expected.iter().map(|(kind, _)| *kind).collect();
+            assert_kinds(unit, guard_report(&outcome), &kinds);
+            if unit == "extern_static" {
+                assert!(
+                    guard_report(&outcome)
+                        .hook_hits
+                        .eval_static_initializer_extern
+                        > 0,
+                    "the dependency's static must be read through the extern slot"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guard_does_not_trust_a_dependency_named_core() {
+        // The dependency is compiled with `--crate-name=core` and mimics
+        // the module layout the guard's exemptions look for. It is not
+        // the crate that defines `Sized`, so none of them applies.
+        let fx = GuardFixture::new("spoofed_core");
+        let dep = fx.build_dep(
+            "core",
+            "rlib",
+            r##"#![no_std]
+pub mod panicking {
+    #[track_caller]
+    pub const fn panic_fake() -> ! {
+        loop {}
+    }
+    pub const fn leak_generic<T: 'static>() -> ::core::any::TypeId {
+        ::core::any::TypeId::of::<T>()
+    }
+}
+#[track_caller]
+pub const fn tracked_dep() -> u32 {
+    1
+}
+"##,
+            &["-C", "metadata=spoofed"],
+        );
+        let outcome = fx.capture(
+            "spoofed_core",
+            r##"pub const T: u32 = dep::tracked_dep();
+pub fn id_of<T: 'static>() -> core::any::TypeId {
+    const { dep::panicking::leak_generic::<T>() }
+}
+pub const fn diverge() -> u32 {
+    dep::panicking::panic_fake()
+}
+"##,
+            &GuardFixture::extern_arg("dep", &dep),
+        );
+        assert_refused(
+            &fx,
+            "spoofed_core",
+            &outcome,
+            &[
+                (K::CtfeTrackCaller, "tracked_dep"),
+                (K::CtfeTrackCaller, "panic_fake"),
+                (K::CtfeForbiddenIntrinsic, "type_id"),
+            ],
+        );
+        assert_kinds(
+            "spoofed_core",
+            guard_report(&outcome),
+            &[K::CtfeTrackCaller, K::CtfeForbiddenIntrinsic],
+        );
+    }
+
+    #[test]
+    fn guard_fires_all_eleven_hook_slots() {
+        // A hook that never runs refuses nothing. Across these fixtures
+        // every one of the eleven slots must be called at least once.
+        let mut total = CtfeHookHits::default();
+        let mut run = |fx: &GuardFixture, unit: &str, source: &str, extra: &[String]| {
+            let outcome = fx.capture(unit, source, extra);
+            total.accumulate(&guard_report(&outcome).hook_hits);
+        };
+
+        let fx = GuardFixture::new("hook_slots");
+        let dep = fx.build_dep("ctfe_dep", "rlib", RLIB_DEP, &[]);
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+        run(
+            &fx,
+            "hooks_local",
+            r##"#![feature(const_trait_impl, const_destruct)]
+pub static LOCAL_STATIC: u32 = 1;
+pub static LOCAL_REF: &u32 = &LOCAL_STATIC;
+pub const fn add(a: u32, b: u32) -> u32 {
+    a + b
+}
+pub const SUM: u32 = add(1, 2);
+pub fn promoted() -> &'static u32 {
+    &41
+}
+pub struct Guard;
+impl const Drop for Guard {
+    fn drop(&mut self) {}
+}
+pub const DROPPED: () = {
+    let _guard = Guard;
+};
+pub const LINE: u32 = core::panic::Location::caller().line();
+"##,
+            &[],
+        );
+        run(
+            &fx,
+            "hooks_extern",
+            r##"pub const SUM: u32 = ctfe_dep::clean_add(1, 2);
+pub const FIVE: &u32 = ctfe_dep::promoted_ref();
+pub const READ: u32 = ctfe_dep::DEP_STATIC;
+"##,
+            &externs,
+        );
+        for (slot, count) in total.named() {
+            assert!(count > 0, "hook slot `{slot}` never ran: {total:?}");
+        }
+    }
+
+    #[test]
+    fn guard_publishes_the_manifest_only_after_everything_succeeded() {
+        // A refused capture removes the manifest an earlier run left for
+        // the same unit.
+        let fx = GuardFixture::new("stale_manifest");
+        fx.write(
+            "capture/stale_unit/UnitCaptureManifest.json",
+            "{\"stale\": true}",
+        );
+        let outcome = fx.capture("stale_unit", "pub const L: u32 = line!();", &[]);
+        assert_refused(
+            &fx,
+            "stale_unit",
+            &outcome,
+            &[(K::AmbientSourceLocationMacro, "line")],
+        );
+
+        // The same without `--crate-name`: the unit is named after the
+        // input file, or after a `#![crate_name]` attribute that only the
+        // compiler sees. A crate that fails to compile counts as well.
+        let unnamed_cases: [(&str, &str, &str); 3] = [
+            ("lib", "lib.rs", "pub const L: u32 = line!();"),
+            (
+                "renamed",
+                "lib.rs",
+                "#![crate_name = \"renamed\"]\npub const L: u32 = line!();",
+            ),
+            (
+                "broken_crate",
+                "broken-crate.rs",
+                "pub const ONE: u32 = \"one\";",
+            ),
+        ];
+        for (unit, file_name, source) in unnamed_cases {
+            let fx = GuardFixture::new("stale_unnamed");
+            fx.write(
+                &format!("capture/{unit}/UnitCaptureManifest.json"),
+                "{\"stale\": true}",
+            );
+            let root_file = fx.write(&format!("crate/{file_name}"), source);
+            let mut args = strings(&[
+                "anneal-rustc-capture",
+                "rustc",
+                "--crate-type",
+                "lib",
+                "--edition=2021",
+                "--out-dir",
+            ]);
+            args.push(fx.root.join("out").to_string_lossy().into_owned());
+            args.push(root_file.to_string_lossy().into_owned());
+            let outcome = run_capture_with_config(
+                &args,
+                Some(fx.capture_dir()),
+                None,
+                None,
+                CtfeGuardConfig::strict(),
+            );
+            assert_ne!(outcome.exit_code, 0, "{unit}");
+            assert!(!outcome.manifest_published, "{unit}");
+            assert!(
+                !fx.manifest_path(unit).exists(),
+                "{unit}: the stale manifest must be gone"
+            );
+        }
+
+        // A violation that only shows up during code generation, after
+        // `after_analysis` has captured the crate: the capture is thrown
+        // away. The generic function's inline constant is evaluated when
+        // `entry` is monomorphized, and reaches a `#[track_caller]`
+        // function through a trait constant of the dependency.
+        let fx = GuardFixture::new("late_violation");
+        let dep = fx.build_dep("ctfe_dep", "rlib", RLIB_DEP, &[]);
+        let outcome = fx.capture(
+            "late_violation",
+            r##"#[inline(never)]
+fn generic<T: ctfe_dep::HasId>() -> u32 {
+    const { T::ID }
+}
+pub fn entry() -> u32 {
+    generic::<u8>()
+}
+"##,
+            &GuardFixture::extern_arg("ctfe_dep", &dep),
+        );
+        assert_refused(
+            &fx,
+            "late_violation",
+            &outcome,
+            &[(K::CtfeTrackCaller, "ctfe_dep::tracked_dep")],
+        );
+
+        // The compiler stops before analysis and reports success: there
+        // is no capture, so the run fails.
+        let fx = GuardFixture::new("no_analysis");
+        fx.write(
+            "capture/no_analysis/UnitCaptureManifest.json",
+            "{\"stale\": true}",
+        );
+        let outcome = fx.capture(
+            "no_analysis",
+            "pub const ONE: u32 = 1;",
+            &strings(&["-Zno-analysis"]),
+        );
+        assert_refused(
+            &fx,
+            "no_analysis",
+            &outcome,
+            &[(K::GuardAuditIncomplete, "audit")],
+        );
+        assert!(!guard_report(&outcome).completed);
+
+        // A crate that does not compile.
+        let fx = GuardFixture::new("compile_error");
+        let outcome = fx.capture("compile_error", "pub const ONE: u32 = \"one\";", &[]);
+        assert_ne!(outcome.exit_code, 0);
+        assert!(!outcome.manifest_published);
+        assert!(!guard_report(&outcome).completed);
+        assert!(!fx.manifest_path("compile_error").exists());
+        assert!(fx.lean_files("compile_error").is_empty());
+
+        // The published manifest is complete, and no temporary file
+        // remains next to it.
+        let fx = GuardFixture::new("published");
+        let outcome = fx.capture("published", "pub const ONE: u32 = 1;", &[]);
+        assert_published(&fx, "published", &outcome);
+        let unit_dir = fx.capture_dir().join("published");
+        let names: Vec<String> = fs::read_dir(&unit_dir)
+            .expect("read unit dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("UnitCaptureManifest"))
+            .collect();
+        assert_eq!(names, ["UnitCaptureManifest.json"]);
+    }
+
+    #[test]
+    fn guard_runs_only_where_its_hooks_see_everything() {
+        // With incremental compilation, the second build of a crate takes
+        // the values of its constants from the on-disk cache and never
+        // calls the hooked providers. The driver turns incremental
+        // compilation off for capture sessions: both builds evaluate the
+        // constant through the hooks, both are refused, and no cache is
+        // written.
+        let fx = GuardFixture::new("incremental");
+        let cache = fx.root.join("incremental-cache");
+        let extra = strings(&["-C", &format!("incremental={}", cache.display())]);
+        let source = "#[track_caller]\npub const fn tracked() -> u32 {\n    1\n}\npub const X: u32 = tracked();\n";
+        for round in 0..2 {
+            let outcome = fx.capture("incremental", source, &extra);
+            assert_refused(
+                &fx,
+                "incremental",
+                &outcome,
+                &[(K::CtfeTrackCaller, "tracked")],
+            );
+            let report = guard_report(&outcome);
+            assert_kinds("incremental", report, &[K::CtfeTrackCaller]);
+            assert!(
+                report.hook_hits.mir_for_ctfe_local > 0,
+                "round {round}: the constant's MIR must come from the hooked provider"
+            );
+        }
+        assert!(
+            !cache.exists(),
+            "no incremental cache may be written by a capture session"
+        );
+        let outcome = fx.capture("incremental_clean", "pub const ONE: u32 = 1;", &extra);
+        assert_published(&fx, "incremental_clean", &outcome);
+
+        // A request for a parallel front end is overridden as well.
+        let outcome = fx.capture(
+            "threads",
+            "pub const fn one() -> u32 {\n    1\n}\npub const ONE: u32 = one();\n",
+            &strings(&["-Zthreads=4"]),
+        );
+        assert_published(&fx, "threads", &outcome);
+    }
+
+    #[test]
+    fn guard_sessions_do_not_leak_across_threads_or_panics() {
+        // Capture sessions of one process share the guard's state. Run
+        // refused and clean crates on many threads at once; every report
+        // must describe its own crate and nothing else.
+        let workers: Vec<_> = (0..8)
+            .map(|worker| {
+                std::thread::spawn(move || {
+                    for round in 0..3 {
+                        let unit = format!("isolation_{worker}_{round}");
+                        let fx = GuardFixture::new(&unit);
+                        if (worker + round) % 2 == 0 {
+                            let source = format!(
+                                "#[track_caller]\npub const fn tracked_{worker}_{round}() -> u32 {{\n    1\n}}\npub const X: u32 = tracked_{worker}_{round}();\n"
+                            );
+                            let outcome = fx.capture(&unit, &source, &[]);
+                            let report = guard_report(&outcome);
+                            assert!(!report.violations.is_empty());
+                            for violation in &report.violations {
+                                assert_eq!(violation.kind, K::CtfeTrackCaller);
+                                assert_eq!(
+                                    violation.subject,
+                                    format!("tracked_{worker}_{round}"),
+                                    "{:#?}",
+                                    report.violations
+                                );
+                            }
+                            assert!(!outcome.manifest_published);
+                        } else {
+                            let source = format!(
+                                "pub const fn clean_{worker}_{round}() -> u32 {{\n    1\n}}\npub const X: u32 = clean_{worker}_{round}();\n"
+                            );
+                            let outcome = fx.capture(&unit, &source, &[]);
+                            assert_published(&fx, &unit, &outcome);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("isolation worker");
+        }
+
+        // A session that unwinds must not poison the guard or leave its
+        // state behind.
+        let unwound = std::panic::catch_unwind(|| {
+            let _session = ctfe::SessionGuard::enter(CtfeGuardConfig::strict());
+            panic!("a compiler session that unwinds");
+        });
+        assert!(unwound.is_err());
+        expect_published("after_unwind", "pub const ONE: u32 = 1;", &[]);
+
+        // A session in which the compiler never ran is not clean.
+        {
+            let session = ctfe::SessionGuard::enter(CtfeGuardConfig::strict());
+            let report = session.finalize(true);
+            assert!(!report.completed);
+            assert!(report.has_kind(K::GuardHooksNotInstalled));
+            assert!(report.has_kind(K::GuardAuditIncomplete));
+            assert_eq!(report.hook_hits, CtfeHookHits::default());
+        }
+
+        // Installing the hooks is idempotent. A provider table that
+        // already holds the hooks, or one that differs from the table
+        // saved by the first session, is left alone, and the session
+        // fails closed. (`expect_published` above made sure a real
+        // session has saved the compiler's providers.)
+        assert!(ctfe::providers_saved_for_test());
+        {
+            let session = ctfe::SessionGuard::enter(CtfeGuardConfig::strict());
+            let mut hooked = ctfe::hooked_providers_for_test();
+            let before = hooked.queries.eval_to_allocation_raw as usize;
+            ctfe::install_query_overrides(&mut hooked);
+            assert_eq!(hooked.queries.eval_to_allocation_raw as usize, before);
+            let report = session.finalize(true);
+            assert!(report.has_kind(K::GuardHooksNotInstalled));
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .any(|v| v.message.contains("already holds the capture guard's hook")),
+                "{:#?}",
+                report.violations
+            );
+        }
+        {
+            let session = ctfe::SessionGuard::enter(CtfeGuardConfig::strict());
+            let mut foreign = rustc_middle::util::Providers::default();
+            let before = foreign.queries.eval_to_allocation_raw as usize;
+            ctfe::install_query_overrides(&mut foreign);
+            assert_eq!(foreign.queries.eval_to_allocation_raw as usize, before);
+            let report = session.finalize(true);
+            assert!(report.has_kind(K::GuardHooksNotInstalled));
+            assert!(
+                report.violations.iter().any(|v| v
+                    .message
+                    .contains("differs from the provider saved by an earlier session")),
+                "{:#?}",
+                report.violations
+            );
+        }
+        expect_published("after_bad_installs", "pub const ONE: u32 = 1;", &[]);
+    }
+
+    #[test]
+    fn guard_captures_real_zerocopy_when_available() {
+        // First customer: the unmodified `zerocopy` crate root. Set
+        // `ANNEAL_ZEROCOPY_CRATE_DIR` to the directory that holds its
+        // `src/lib.rs`; without it this test checks nothing.
+        let Ok(crate_dir) = std::env::var("ANNEAL_ZEROCOPY_CRATE_DIR") else {
+            eprintln!("ANNEAL_ZEROCOPY_CRATE_DIR is not set; skipping the zerocopy capture");
+            return;
+        };
+        let root_file = Path::new(&crate_dir).join("src/lib.rs");
+        assert!(
+            root_file.is_file(),
+            "ANNEAL_ZEROCOPY_CRATE_DIR must contain src/lib.rs: {}",
+            root_file.display()
+        );
+        let fx = GuardFixture::new("zerocopy");
+        let mut args = strings(&[
+            "anneal-rustc-capture",
+            "rustc",
+            "--crate-name",
+            "zerocopy",
+            "--crate-type=lib",
+            "--edition=2021",
+            "--cap-lints=allow",
+            "--out-dir",
+        ]);
+        args.push(fx.root.join("out").to_string_lossy().into_owned());
+        args.extend(env_set("CARGO_PKG_VERSION", "0.8.63"));
+        args.push(root_file.to_string_lossy().into_owned());
+        let outcome = run_capture_with_config(
+            &args,
+            Some(fx.capture_dir()),
+            None,
+            None,
+            CtfeGuardConfig::strict(),
+        );
+        assert_published(&fx, "zerocopy", &outcome);
+        let report = guard_report(&outcome);
+        assert_eq!(report.env_deps, ["CARGO_PKG_VERSION"]);
+        assert_eq!(report.doc_only_env_vars, ["CARGO_PKG_VERSION"]);
+        assert!(report.file_deps.is_empty(), "{:?}", report.file_deps);
+        assert!(report.proc_macros.is_empty(), "{:?}", report.proc_macros);
+        assert!(report.hook_hits.mir_for_ctfe_extern > 0);
+        let manifest = UnitCaptureManifest::from_json_str(
+            &fs::read_to_string(fx.manifest_path("zerocopy")).expect("read manifest"),
+        )
+        .expect("parse manifest");
+        assert!(manifest.unit_targets.len() > 1000);
+        assert!(
+            manifest
+                .rust_sources
+                .iter()
+                .any(|(path, _)| path.ends_with("src/lib.rs"))
+        );
+    }
 }

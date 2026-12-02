@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -22,6 +23,8 @@ use rustc_session::EarlyDiagCtxt;
 use rustc_session::config::ErrorOutputType;
 use rustc_span::FileName;
 
+use crate::ctfe;
+use crate::ctfe_guard::{CtfeAuditReport, CtfeGuardConfig, CtfeViolation};
 use crate::lean_emit::{IrContractRole, emit_mir_lean_module};
 use crate::manifest::{
     ANNEAL_CAPTURE_DIR_ENV, ANNEAL_CAPTURE_FILTER_ENV, CapturedItemKind, CapturedTarget,
@@ -69,6 +72,91 @@ pub struct AnnealCaptureCallbacks {
     capture_filter: Option<String>,
     rustc_args: Vec<String>,
     capture_error: Option<String>,
+    /// The unit manifest and the files written for it, held back until the
+    /// compiler has returned and the capture guard has given its verdict.
+    pending_capture: Option<PendingCapture>,
+    /// Set as the last step of a successful `after_analysis`. Nothing else
+    /// sets it, so it is the positive signal that the capture ran to its
+    /// end.
+    analysis_completed: bool,
+    #[cfg(test)]
+    stdin_source_for_test: Option<String>,
+}
+
+/// A captured unit whose manifest has not been published yet.
+///
+/// `UnitCaptureManifest.json` is what tells `trusted/audit/` and
+/// `cargo-anneal` that a unit was captured. It is therefore written last,
+/// in one atomic step, and only after every check has passed; see
+/// [`run_capture_with_config`].
+struct PendingCapture {
+    manifest_path: PathBuf,
+    manifest_json: String,
+    /// The `Mir/<Crate>/<Item>.lean` files written for this unit. Without a
+    /// manifest nothing refers to them; they are removed if the capture is
+    /// refused after all.
+    written_files: Vec<PathBuf>,
+}
+
+impl PendingCapture {
+    /// Publishes the manifest: writes it to a temporary file next to its
+    /// final place, flushes it to disk, and renames it over the final name.
+    /// A reader sees either no manifest or the complete one.
+    fn commit(self) -> Result<(), String> {
+        let tmp_path = self
+            .manifest_path
+            .with_extension(format!("json.tmp-{}", std::process::id()));
+        let write = || -> std::io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(self.manifest_json.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&tmp_path, &self.manifest_path)
+        };
+        write().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!(
+                "failed to publish UnitCaptureManifest `{}`: {e}",
+                self.manifest_path.display()
+            )
+        })
+    }
+
+    /// Removes the files of a capture that will not be published.
+    fn discard(self) {
+        for path in &self.written_files {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Removes a `UnitCaptureManifest.json` that an earlier run left in
+/// `unit_dir`, so that it cannot be mistaken for the result of this run.
+fn remove_stale_unit_manifest(unit_dir: &Path) -> Result<(), String> {
+    let manifest_path = unit_dir.join(UNIT_MANIFEST_FILE_NAME);
+    match fs::remove_file(&manifest_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "failed to remove stale UnitCaptureManifest `{}`: {e}",
+            manifest_path.display()
+        )),
+    }
+}
+
+/// File name of the per-unit manifest inside its unit directory.
+const UNIT_MANIFEST_FILE_NAME: &str = "UnitCaptureManifest.json";
+
+/// The unit directory name of the crate `crate_name`: the override if one
+/// was given, else the name derived from the crate name and the arguments.
+fn resolve_unit_id(
+    crate_name: &str,
+    unit_id_override: Option<&str>,
+    rustc_args: &[String],
+) -> String {
+    match unit_id_override {
+        Some(id) if !id.is_empty() => id.to_owned(),
+        _ => derive_unit_id(crate_name, rustc_args),
+    }
 }
 
 impl AnnealCaptureCallbacks {
@@ -88,6 +176,10 @@ impl AnnealCaptureCallbacks {
             capture_filter,
             rustc_args,
             capture_error: None,
+            pending_capture: None,
+            analysis_completed: false,
+            #[cfg(test)]
+            stdin_source_for_test: None,
         }
     }
 
@@ -100,25 +192,109 @@ impl AnnealCaptureCallbacks {
 }
 
 impl Callbacks for AnnealCaptureCallbacks {
+    /// Prepares the compiler session for a guarded capture.
+    ///
+    /// - Installs the capture guard's query hooks
+    ///   ([`ctfe::override_queries`]).
+    /// - Turns incremental compilation off. With it on, the compiler takes
+    ///   the results of earlier sessions from its on-disk cache instead of
+    ///   calling the providers the guard hooks, so a constant evaluated in a
+    ///   previous build would not be seen. The cache only saves work; the
+    ///   compiled output does not depend on it.
+    /// - Runs the compiler front end on one thread. The guard tracks which
+    ///   constant is being evaluated per thread.
+    ///
+    /// `rustc` (`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`) marks the hooked
+    /// evaluation queries as cached on disk, and takes the number of
+    /// threads from the option cleared here
+    /// ([`compiler/rustc_middle/src/queries.rs` lines 1312-1319](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/queries.rs#L1312-L1319),
+    /// [`compiler/rustc_interface/src/interface.rs` line 412](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_interface/src/interface.rs#L412)):
+    ///
+    /// ```text
+    /// query eval_to_allocation_raw(key: ty::PseudoCanonicalInput<'tcx, GlobalId<'tcx>>)
+    ///     -> EvalToAllocationRawResult<'tcx> {
+    ///     desc {
+    ///         "const-evaluating + checking `{}`",
+    ///         key.value.display(tcx)
+    ///     }
+    ///     cache_on_disk
+    /// }
+    /// ```
+    ///
+    /// ```text
+    /// config.opts.unstable_opts.threads.unwrap_or(1),
+    /// ```
+    ///
+    /// The guard checks both conditions again on the running session and
+    /// refuses the crate if they do not hold.
+    fn config(&mut self, config: &mut interface::Config) {
+        config.override_queries = Some(ctfe::override_queries);
+        config.opts.incremental = None;
+        config.opts.unstable_opts.threads = None;
+        #[cfg(test)]
+        if let Some(source) = &self.stdin_source_for_test {
+            config.input = rustc_session::config::Input::Str {
+                name: FileName::anon_source_code(source),
+                input: source.clone(),
+            };
+        }
+    }
+
+    /// Audits the crate, then captures it, then audits again.
+    ///
+    /// The capture guard runs first, so that a crate it refuses is not
+    /// captured at all. Capturing evaluates the constants that occur in the
+    /// captured bodies, which can reach compile-time bodies nothing had
+    /// evaluated before, so the whole-crate closure runs a second time
+    /// afterwards. The unit manifest is not written here; it is handed to
+    /// [`run_capture_with_config`], which publishes it once the compiler
+    /// has returned.
     fn after_analysis<'tcx>(
         &mut self,
         _compiler: &interface::Compiler,
         tcx: TyCtxt<'tcx>,
     ) -> Compilation {
+        // Whatever happens next, a manifest that an earlier run left for
+        // this unit is not the result of this run. The unit is now known
+        // for certain, including a crate name set by `#![crate_name]`.
+        let crate_name = tcx.crate_name(LOCAL_CRATE);
+        let unit_id = resolve_unit_id(
+            crate_name.as_str(),
+            self.unit_id_override.as_deref(),
+            &self.rustc_args,
+        );
+        if let Err(err) = remove_stale_unit_manifest(&self.capture_dir.join(unit_id)) {
+            self.capture_error = Some(err);
+            return Compilation::Continue;
+        }
+
         // Skip MIR extraction if type-checking or borrow-checking reported any
         // compilation errors.
         if tcx.dcx().has_errors().is_some() {
             return Compilation::Continue;
         }
 
-        if let Err(err) = capture_crate_unit(
+        ctfe::audit_ambient_channels(tcx);
+        ctfe::audit_after_analysis(tcx);
+        if !ctfe::current_violations().is_empty() {
+            // Refused. The verdict is rendered once, after the compiler
+            // has returned.
+            return Compilation::Continue;
+        }
+
+        match capture_crate_unit(
             tcx,
             &self.capture_dir,
             self.unit_id_override.as_deref(),
             self.capture_filter.as_deref(),
             &self.rustc_args,
         ) {
-            self.capture_error = Some(err);
+            Ok(pending) => {
+                ctfe::audit_after_analysis(tcx);
+                self.pending_capture = Some(pending);
+                self.analysis_completed = true;
+            }
+            Err(err) => self.capture_error = Some(err),
         }
 
         Compilation::Continue
@@ -220,12 +396,9 @@ fn capture_crate_unit<'tcx>(
     unit_id_override: Option<&str>,
     capture_filter: Option<&str>,
     rustc_args: &[String],
-) -> Result<(), String> {
+) -> Result<PendingCapture, String> {
     let crate_name = tcx.crate_name(LOCAL_CRATE).as_str().to_owned();
-    let unit_id = match unit_id_override {
-        Some(id) if !id.is_empty() => id.to_owned(),
-        _ => derive_unit_id(&crate_name, rustc_args),
-    };
+    let unit_id = resolve_unit_id(&crate_name, unit_id_override, rustc_args);
 
     let unit_dir = capture_dir.join(&unit_id);
     fs::create_dir_all(&unit_dir).map_err(|e| {
@@ -234,6 +407,7 @@ fn capture_crate_unit<'tcx>(
             unit_dir.display()
         )
     })?;
+    let mut written_files: Vec<PathBuf> = Vec::new();
 
     let is_primary_package = is_primary_package_env(&crate_name);
     let rust_sources = collect_local_source_digests(tcx, is_primary_package);
@@ -405,6 +579,7 @@ fn capture_crate_unit<'tcx>(
                 mir_full_path.display()
             )
         })?;
+        written_files.push(mir_full_path);
 
         let mut manifest_trait_impls = Vec::new();
         for ti in ir_captured.trait_impls {
@@ -504,6 +679,7 @@ fn capture_crate_unit<'tcx>(
                     mir_full_path.display()
                 )
             })?;
+            written_files.push(mir_full_path);
 
             let mut manifest_trait_impls = Vec::new();
             for ti in ir_captured.trait_impls {
@@ -545,16 +721,11 @@ fn capture_crate_unit<'tcx>(
         unit_targets,
     };
 
-    let manifest_json = unit_manifest.to_json_string();
-    let manifest_path = unit_dir.join("UnitCaptureManifest.json");
-    fs::write(&manifest_path, manifest_json.as_bytes()).map_err(|e| {
-        format!(
-            "failed to write UnitCaptureManifest `{}`: {e}",
-            manifest_path.display()
-        )
-    })?;
-
-    Ok(())
+    Ok(PendingCapture {
+        manifest_path: unit_dir.join(UNIT_MANIFEST_FILE_NAME),
+        manifest_json: unit_manifest.to_json_string(),
+        written_files,
+    })
 }
 
 /// Collects SHA-256 digests of all real source files belonging to `LOCAL_CRATE`
@@ -979,31 +1150,126 @@ pub fn run_with_args(
 
 /// Runs the compiler driver with explicit arguments, optional capture directory
 /// configuration, and optional capture filter patterns.
+///
+/// Capture sessions run under the strict capture guard
+/// ([`CtfeGuardConfig::strict`]); see [`run_capture_with_config`].
 pub fn run_with_args_and_filter(
     raw_args: &[String],
     capture_dir: Option<PathBuf>,
     unit_id_override: Option<String>,
     capture_filter: Option<String>,
 ) -> i32 {
+    run_capture_with_config(
+        raw_args,
+        capture_dir,
+        unit_id_override,
+        capture_filter,
+        CtfeGuardConfig::strict(),
+    )
+    .exit_code
+}
+
+/// Result of [`run_capture_with_config`].
+#[derive(Debug)]
+pub struct CaptureOutcome {
+    /// Process exit code: `0` only if the compiler succeeded and, for a
+    /// capture session, the capture guard found nothing.
+    pub exit_code: i32,
+    /// The capture guard's report. `None` for sessions that do not capture
+    /// (no capture directory, or an invocation such as `--version` or a
+    /// build script that is passed through to the compiler).
+    pub report: Option<CtfeAuditReport>,
+    /// Whether `UnitCaptureManifest.json` was published for this unit.
+    pub manifest_published: bool,
+}
+
+/// The unit directory name, as far as it can be told from the arguments
+/// alone.
+///
+/// The crate name is the compiler's to decide: `--crate-name` if given
+/// (Cargo always gives it), else a `#![crate_name]` attribute, else the
+/// stem of the input file with `-` replaced by `_`. This function knows the
+/// first and the last of these. It is used to remove a stale manifest
+/// before the compiler starts; `after_analysis` repeats the removal with
+/// the compiler's own answer, which covers the attribute.
+fn unit_id_from_args(rustc_args: &[String], unit_id_override: Option<&str>) -> Option<String> {
+    if let Some(id) = unit_id_override.filter(|id| !id.is_empty()) {
+        return Some(id.to_owned());
+    }
+    let mut crate_name: Option<String> = None;
+    let mut input_stem: Option<String> = None;
+    let mut iter = rustc_args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--crate-name" {
+            crate_name = iter.next().cloned();
+        } else if let Some(name) = arg.strip_prefix("--crate-name=") {
+            crate_name = Some(name.to_owned());
+        } else if !arg.starts_with('-') && arg.ends_with(".rs") {
+            input_stem = Path::new(arg)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(|stem| stem.replace('-', "_"));
+        }
+    }
+    crate_name
+        .or(input_stem)
+        .map(|name| derive_unit_id(&name, rustc_args))
+}
+
+/// Renders the capture guard's refusal for the terminal.
+fn render_violations(violations: &[CtfeViolation]) -> String {
+    let mut out = format!(
+        "the capture guard refused this crate ({} finding{}):",
+        violations.len(),
+        if violations.len() == 1 { "" } else { "s" }
+    );
+    for violation in violations {
+        out.push_str("\n  ");
+        out.push_str(&violation.to_string());
+    }
+    out
+}
+
+/// Runs the compiler driver; for a capture session, runs it under the
+/// capture guard configured by `guard_config` and publishes the unit
+/// manifest only if everything succeeded.
+///
+/// A capture session publishes `UnitCaptureManifest.json` if and only if
+/// all of the following hold, checked after the compiler has returned:
+///
+/// 1. the compiler exited successfully;
+/// 2. `after_analysis` ran to its end and produced a capture (a compiler
+///    that stops early, for whatever reason, leaves this unset);
+/// 3. the capture guard's audit completed and its report has no
+///    violation, including for constants evaluated during
+///    monomorphization and code generation, after `after_analysis`;
+/// 4. `guard_config` is [`CtfeGuardConfig::strict`]. A weaker
+///    configuration is audit-only: it returns the report and publishes
+///    nothing.
+///
+/// A manifest that an earlier run left for the same unit is removed twice:
+/// before the compiler starts, for the unit the arguments name, and at the
+/// start of `after_analysis`, for the unit the compiler settled on. A run
+/// that fails, is refused, or never returns therefore cannot leave a stale
+/// manifest that looks like its result.
+///
+/// The exit status alone is not the completion signal. A procedural macro
+/// can end the process with status 0 during expansion; no manifest exists
+/// then.
+pub fn run_capture_with_config(
+    raw_args: &[String],
+    capture_dir: Option<PathBuf>,
+    unit_id_override: Option<String>,
+    capture_filter: Option<String>,
+    guard_config: CtfeGuardConfig,
+) -> CaptureOutcome {
     let rustc_args = normalize_wrapper_args(raw_args);
 
     if let Some(dir) = capture_dir {
         if should_run_capture_for_args(&rustc_args) {
-            let mut callbacks =
-                AnnealCaptureCallbacks::new(dir, unit_id_override, rustc_args.clone())
-                    .with_filter(capture_filter);
-            let exit_code = rustc_driver::catch_with_exit_code(|| {
-                rustc_driver::run_compiler(&rustc_args, &mut callbacks);
-            });
-            if let Some(err) = callbacks.capture_error {
-                eprintln!("anneal-rustc-capture error: {err}");
-                return rustc_driver::EXIT_FAILURE;
-            }
-            return if exit_code == std::process::ExitCode::SUCCESS {
-                rustc_driver::EXIT_SUCCESS
-            } else {
-                rustc_driver::EXIT_FAILURE
-            };
+            let callbacks = AnnealCaptureCallbacks::new(dir, unit_id_override, rustc_args.clone())
+                .with_filter(capture_filter);
+            return run_capture_session(&rustc_args, callbacks, guard_config);
         }
     }
 
@@ -1011,9 +1277,114 @@ pub fn run_with_args_and_filter(
     let exit_code = rustc_driver::catch_with_exit_code(|| {
         rustc_driver::run_compiler(&rustc_args, &mut callbacks);
     });
-    if exit_code == std::process::ExitCode::SUCCESS {
-        rustc_driver::EXIT_SUCCESS
-    } else {
-        rustc_driver::EXIT_FAILURE
+    CaptureOutcome {
+        exit_code: if exit_code == std::process::ExitCode::SUCCESS {
+            rustc_driver::EXIT_SUCCESS
+        } else {
+            rustc_driver::EXIT_FAILURE
+        },
+        report: None,
+        manifest_published: false,
     }
+}
+
+/// Runs one guarded capture session with `callbacks` and decides whether
+/// to publish its manifest; see [`run_capture_with_config`].
+fn run_capture_session(
+    rustc_args: &[String],
+    mut callbacks: AnnealCaptureCallbacks,
+    guard_config: CtfeGuardConfig,
+) -> CaptureOutcome {
+    let fail = |message: Option<String>, report: Option<CtfeAuditReport>| {
+        if let Some(message) = message {
+            eprintln!("anneal-rustc-capture error: {message}");
+        }
+        CaptureOutcome {
+            exit_code: rustc_driver::EXIT_FAILURE,
+            report,
+            manifest_published: false,
+        }
+    };
+
+    if let Some(unit_id) = unit_id_from_args(rustc_args, callbacks.unit_id_override.as_deref())
+        && let Err(err) = remove_stale_unit_manifest(&callbacks.capture_dir.join(unit_id))
+    {
+        return fail(Some(err), None);
+    }
+
+    let session = ctfe::SessionGuard::enter(guard_config);
+    let exit_code = rustc_driver::catch_with_exit_code(|| {
+        rustc_driver::run_compiler(rustc_args, &mut callbacks);
+    });
+    let compiler_succeeded = exit_code == std::process::ExitCode::SUCCESS;
+    let captured = callbacks.analysis_completed && callbacks.capture_error.is_none();
+    let report = session.finalize(compiler_succeeded && captured);
+    drop(session);
+
+    let pending = callbacks.pending_capture.take();
+    let discard = |pending: Option<PendingCapture>| {
+        if let Some(pending) = pending {
+            pending.discard();
+        }
+    };
+
+    if let Some(err) = callbacks.capture_error.take() {
+        discard(pending);
+        return fail(Some(err), Some(report));
+    }
+    if !compiler_succeeded {
+        // The compiler has reported its own errors.
+        discard(pending);
+        return fail(None, Some(report));
+    }
+    if !report.violations.is_empty() {
+        discard(pending);
+        let message = render_violations(&report.violations);
+        return fail(Some(message), Some(report));
+    }
+    let (true, true, Some(pending)) = (report.completed, callbacks.analysis_completed, pending)
+    else {
+        return fail(
+            Some(
+                "the compiler returned without completing the capture; no unit manifest was \
+                 published"
+                    .to_owned(),
+            ),
+            Some(report),
+        );
+    };
+    if !guard_config.is_strict() {
+        // Audit-only: a configuration weaker than the strict one never
+        // publishes a manifest.
+        pending.discard();
+        return CaptureOutcome {
+            exit_code: rustc_driver::EXIT_SUCCESS,
+            report: Some(report),
+            manifest_published: false,
+        };
+    }
+    if let Err(err) = pending.commit() {
+        return fail(Some(err), Some(report));
+    }
+    CaptureOutcome {
+        exit_code: rustc_driver::EXIT_SUCCESS,
+        report: Some(report),
+        manifest_published: true,
+    }
+}
+
+/// Test-only entry point: a strict or audit-only capture session whose
+/// crate root is `source`, given to the compiler as a string, the way it
+/// reads a crate from standard input.
+#[cfg(test)]
+pub(crate) fn run_capture_from_source_string_for_test(
+    raw_args: &[String],
+    capture_dir: PathBuf,
+    source: &str,
+    guard_config: CtfeGuardConfig,
+) -> CaptureOutcome {
+    let rustc_args = normalize_wrapper_args(raw_args);
+    let mut callbacks = AnnealCaptureCallbacks::new(capture_dir, None, rustc_args.clone());
+    callbacks.stdin_source_for_test = Some(source.to_owned());
+    run_capture_session(&rustc_args, callbacks, guard_config)
 }

@@ -989,25 +989,35 @@ impl<'tcx> MirLowerCtx<'tcx> {
     /// >```
     ///
     /// Source: https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/mir/consts.rs#L33-L71
+    ///
+    /// Every constant, including one that already is a value, goes through
+    /// [`crate::ctfe::eval_mir_const_audited`]: the value serialized here
+    /// becomes part of the captured unit, so the capture guard checks it
+    /// (and whatever evaluating it runs) like any other constant of the
+    /// crate. A refusal is recorded in the guard's session, which stops the
+    /// unit from being published; the operand is then lowered as
+    /// unevaluated, like a constant that is too generic to evaluate.
     fn lower_const_operand(&mut self, const_op: &ConstOperand<'tcx>) -> IrConstOperand {
         let ty = self.lower_ty(const_op.const_.ty());
         let typing_env = self.layout_builder.typing_env();
-        let val = match const_op.const_ {
-            Const::Val(cv, _) => self.lower_const_value(cv),
-            Const::Ty(_, ct) => {
-                if let Ok(cv) = const_op.const_.eval(self.tcx, typing_env, const_op.span) {
-                    self.lower_const_value(cv)
-                } else {
-                    IrConstValue::Unevaluated(format!("{ct:?}"))
-                }
-            }
-            Const::Unevaluated(uneval, _) => {
-                if let Ok(cv) = const_op.const_.eval(self.tcx, typing_env, DUMMY_SP) {
-                    self.lower_const_value(cv)
-                } else {
+        let span = match const_op.const_ {
+            Const::Unevaluated(..) => DUMMY_SP,
+            Const::Val(..) | Const::Ty(..) => const_op.span,
+        };
+        let val = match crate::ctfe::eval_mir_const_audited(
+            self.tcx,
+            typing_env,
+            const_op.const_,
+            span,
+        ) {
+            Ok(cv) => self.lower_const_value(cv),
+            Err(_) => match const_op.const_ {
+                Const::Val(..) => IrConstValue::Unevaluated(format!("{:?}", const_op.const_)),
+                Const::Ty(_, ct) => IrConstValue::Unevaluated(format!("{ct:?}")),
+                Const::Unevaluated(uneval, _) => {
                     IrConstValue::Unevaluated(canonical_def_path(self.tcx, uneval.def))
                 }
-            }
+            },
         };
         IrConstOperand { ty, val }
     }
@@ -2628,10 +2638,11 @@ pub fn should_capture_non_local_callee(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     if def_id.is_local() {
         return false;
     }
-    if !matches!(
-        tcx.def_kind(def_id),
-        DefKind::Fn | DefKind::AssocFn | DefKind::Closure
-    ) {
+    // Closures of other crates are not captured. The checks below and the
+    // lowering that follows ask for an item name and a function signature,
+    // neither of which a closure has, and asking aborts the compiler
+    // (`zerocopy` reaches `core::iter::Iterator::all::check::{closure#0}`).
+    if !matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
         return false;
     }
     if tcx.is_foreign_item(def_id) || tcx.is_constructor(def_id) {
@@ -2671,15 +2682,27 @@ fn record_referenced_ty<'tcx>(
     out: &mut Vec<(DefId, Option<rustc_middle::ty::GenericArgsRef<'tcx>>)>,
 ) {
     use rustc_middle::ty::TypeVisitableExt;
+    let was_instantiated = parent_substs.is_some_and(|p_substs| {
+        p_substs.len() == tcx.generics_of(owner_def_id).count() && !ty.has_escaping_bound_vars()
+    });
     let instantiated_ty = if let Some(p_substs) = parent_substs
-        && p_substs.len() == tcx.generics_of(owner_def_id).count()
-        && !ty.has_escaping_bound_vars()
+        && was_instantiated
     {
         rustc_middle::ty::EarlyBinder::bind(ty)
             .instantiate(tcx, p_substs)
             .skip_norm_wip()
     } else {
         ty
+    };
+    // Everything found inside `instantiated_ty` is already expressed in the
+    // caller's generics. Instantiating it with `parent_substs` a second
+    // time would substitute the caller's own parameters by position into
+    // the callee's argument list: the wrong type, or a compiler panic when
+    // a type parameter meets a const argument (`zerocopy` hits the latter).
+    let nested_parent_substs = if was_instantiated {
+        None
+    } else {
+        parent_substs
     };
     let ty_resolve_env = if !instantiated_ty.has_non_region_param() {
         rustc_middle::ty::TypingEnv::fully_monomorphized()
@@ -2702,9 +2725,12 @@ fn record_referenced_ty<'tcx>(
         };
         match *inner_ty.kind() {
             TyKind::FnDef(callee_def_id, raw_substs) => {
-                let effective_substs = if let Some(p_substs) = parent_substs
-                    && p_substs.len() == tcx.generics_of(owner_def_id).count()
-                    && !raw_substs.has_escaping_bound_vars()
+                let substs_instantiated_here = nested_parent_substs.is_some_and(|p_substs| {
+                    p_substs.len() == tcx.generics_of(owner_def_id).count()
+                        && !raw_substs.has_escaping_bound_vars()
+                });
+                let effective_substs = if let Some(p_substs) = nested_parent_substs
+                    && substs_instantiated_here
                 {
                     rustc_middle::ty::EarlyBinder::bind(raw_substs)
                         .instantiate(tcx, p_substs)
@@ -2734,7 +2760,16 @@ fn record_referenced_ty<'tcx>(
                 };
                 out.push((callee_def_id, callee_substs_opt));
 
+                // After instantiation with a call site's arguments, any type
+                // parameter that is left belongs to the caller, and
+                // `typing_env` (the owner's) says nothing about it.
+                // Resolving an instance under the wrong environment aborts
+                // the compiler when normalization fails (`zerocopy` hits
+                // this), so such a callee is recorded unresolved.
+                let env_matches_params = !norm_substs.has_non_region_param()
+                    || !(was_instantiated || substs_instantiated_here);
                 if !norm_substs.has_escaping_bound_vars()
+                    && env_matches_params
                     && let Ok(Some(instance)) = rustc_middle::ty::Instance::try_resolve(
                         tcx,
                         resolve_env,
@@ -2755,7 +2790,7 @@ fn record_referenced_ty<'tcx>(
             TyKind::Closure(closure_def_id, raw_substs)
             | TyKind::CoroutineClosure(closure_def_id, raw_substs)
             | TyKind::Coroutine(closure_def_id, raw_substs) => {
-                let effective_substs = if let Some(p_substs) = parent_substs
+                let effective_substs = if let Some(p_substs) = nested_parent_substs
                     && p_substs.len() == tcx.generics_of(owner_def_id).count()
                     && !raw_substs.has_escaping_bound_vars()
                 {
@@ -2794,15 +2829,25 @@ fn record_referenced_alloc<'tcx>(
     match tcx.global_alloc(alloc_id) {
         GlobalAlloc::Function { instance } => {
             let raw_args = instance.args;
+            let args_instantiated = parent_substs.is_some_and(|p_substs| {
+                p_substs.len() == tcx.generics_of(owner_def_id).count()
+                    && !raw_args.has_escaping_bound_vars()
+            });
             let effective_args = if let Some(p_substs) = parent_substs
-                && p_substs.len() == tcx.generics_of(owner_def_id).count()
-                && !raw_args.has_escaping_bound_vars()
+                && args_instantiated
             {
                 rustc_middle::ty::EarlyBinder::bind(raw_args)
                     .instantiate(tcx, p_substs)
                     .skip_norm_wip()
             } else {
                 raw_args
+            };
+            // Types taken from the instantiated arguments must not be
+            // instantiated again (see `record_referenced_ty`).
+            let arg_parent_substs = if args_instantiated {
+                None
+            } else {
+                parent_substs
             };
             let inst_args = tcx.erase_and_anonymize_regions(effective_args);
             let resolve_env = if !inst_args.has_non_region_param() {
@@ -2825,7 +2870,11 @@ fn record_referenced_alloc<'tcx>(
                 None
             };
             out.push((instance.def_id(), inst_args_opt));
+            // As in `record_referenced_ty`: no instance resolution when the
+            // remaining type parameters are the caller's, not the owner's.
+            let env_matches_params = !norm_args.has_non_region_param() || !args_instantiated;
             if !norm_args.has_escaping_bound_vars()
+                && env_matches_params
                 && let Ok(Some(resolved)) = rustc_middle::ty::Instance::try_resolve(
                     tcx,
                     resolve_env,
@@ -2847,7 +2896,7 @@ fn record_referenced_alloc<'tcx>(
                         tcx,
                         owner_def_id,
                         typing_env,
-                        parent_substs,
+                        arg_parent_substs,
                         arg_ty,
                         out,
                     );
@@ -2953,12 +3002,15 @@ fn record_referenced_operand<'tcx>(
         } else {
             typing_env
         };
-        let cv_opt = match effective_const {
-            Const::Val(cv, _) => Some(cv),
-            _ if !effective_const.has_escaping_bound_vars() => {
-                effective_const.eval(tcx, eval_env, c.span).ok()
+        // Evaluated under the capture guard, like the operands that are
+        // lowered into the captured body (`lower_const_operand`).
+        let cv_opt = if effective_const.has_escaping_bound_vars() {
+            match effective_const {
+                Const::Val(cv, _) => Some(cv),
+                _ => None,
             }
-            _ => None,
+        } else {
+            crate::ctfe::eval_mir_const_audited(tcx, eval_env, effective_const, c.span).ok()
         };
         if let Some(cv) = cv_opt {
             match cv {
@@ -3068,15 +3120,26 @@ pub fn collect_referenced_callees<'tcx>(
                             | AggregateKind::CoroutineClosure(closure_def_id, substs)
                             | AggregateKind::Coroutine(closure_def_id, substs) = **kind
                             {
+                                let substs_instantiated = parent_substs.is_some_and(|p_substs| {
+                                    p_substs.len() == tcx.generics_of(owner_def_id).count()
+                                        && !substs.has_escaping_bound_vars()
+                                });
                                 let effective_substs = if let Some(p_substs) = parent_substs
-                                    && p_substs.len() == tcx.generics_of(owner_def_id).count()
-                                    && !substs.has_escaping_bound_vars()
+                                    && substs_instantiated
                                 {
                                     rustc_middle::ty::EarlyBinder::bind(substs)
                                         .instantiate(tcx, p_substs)
                                         .skip_norm_wip()
                                 } else {
                                     substs
+                                };
+                                // Types taken from the instantiated closure
+                                // arguments must not be instantiated again
+                                // (see `record_referenced_ty`).
+                                let arg_parent_substs = if substs_instantiated {
+                                    None
+                                } else {
+                                    parent_substs
                                 };
                                 let erased_substs =
                                     tcx.erase_and_anonymize_regions(effective_substs);
@@ -3093,7 +3156,7 @@ pub fn collect_referenced_callees<'tcx>(
                                             tcx,
                                             owner_def_id,
                                             typing_env,
-                                            parent_substs,
+                                            arg_parent_substs,
                                             inner_ty,
                                             &mut out,
                                         );
