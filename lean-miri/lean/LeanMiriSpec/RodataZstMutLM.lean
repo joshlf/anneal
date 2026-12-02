@@ -1064,13 +1064,7 @@ theorem lm_getAllocRawMut_live_rodata_rejects {Prov Extra MachineKind HookState 
     (hRo : entry.allocation.mutability = .Not) :
     (MemoryLifecycle.getAllocRawMut memory hooksState id globalKind globalHooks).outcome =
       .error (.readOnlyAllocation id) := by
-  have hBeq : (entry.allocation.mutability == .Not) = true := by rw [hRo]; rfl
-  unfold MemoryLifecycle.getAllocRawMut
-  simp only [Id.run, hLive]
-  change (if (entry.allocation.mutability == .Not) = true then _ else _ :
-    MemoryAccessResult Prov Extra MachineKind HookState (Allocation Prov Extra)).outcome = _
-  simp only [hBeq, ↓reduceIte]
-  rfl
+  simp [MemoryLifecycle.getAllocRawMut, hLive, hRo]
 
 end UniversalLaws
 
@@ -1593,10 +1587,36 @@ run_cmd do
           todo := todo ++ v.value.getUsedConstants
     unless seen.contains req do
       throwError "shadow-evaluator audit: {thm} does not reach real {req}"
-  -- 3. Standard-3-axiom purity & non-vacuous theorem-count floor (>= 18).
+  -- 3. Standard-3-axiom purity, safety/totality, zero `._unsafe_rec`, & theorem-count floor (>= 18).
+  let badSuffix : String := "_" ++ "uns" ++ "afe" ++ "_rec"
+  let rec isBadRecName : Lean.Name → Bool
+    | .str p s => s == badSuffix || isBadRecName p
+    | .num p _ => isBadRecName p
+    | .anonymous => false
   let mut checked : Nat := 0
   let mut theorems : Nat := 0
+  let mut reachSeen : NameSet := {}
+  let mut reachWork : Array Lean.Name := #[]
   for (c, info) in env.constants.map₂.toList do
+    if isBadRecName c then
+      throwError "forbidden rec companion name: {c}"
+    if env.contains (Lean.Name.str c badSuffix) then
+      throwError "forbidden rec companion generated for {c}"
+    let userName := (Lean.privateToUserName? c).getD c
+    if ns.isPrefixOf userName then
+      if info.isUnsafe || info.isPartial then
+        throwError "{c} is not safe/total"
+      if let .defnInfo v := info then
+        if v.safety != .safe then
+          throwError "{c} does not have safe definition safety"
+      for u in info.type.getUsedConstants do
+        if isBadRecName u then
+          throwError "{c} type references forbidden rec companion {u}"
+      if let some v := info.value? (allowOpaque := true) then
+        for u in v.getUsedConstants do
+          if isBadRecName u then
+            throwError "{c} body references forbidden rec companion {u}"
+      reachWork := reachWork.push c
     for a in ← liftCoreM <| Lean.collectAxioms c do
       if a == ``sorryAx then throwError "{c} depends on sorryAx"
       if a == ``Lean.ofReduceBool || a == ``Lean.trustCompiler then
@@ -1606,9 +1626,20 @@ run_cmd do
     checked := checked + 1
     if ns.isPrefixOf c && !c.isInternal then
       if let .thmInfo _ := info then theorems := theorems + 1
+  while !reachWork.isEmpty do
+    let n := reachWork.back!
+    reachWork := reachWork.pop
+    if reachSeen.contains n then continue
+    reachSeen := reachSeen.insert n
+    if isBadRecName n then
+      throwError "LeanMiriSpec.RodataZstMutLM transitively reaches forbidden rec companion {n}"
+    if let some ci := env.find? n then
+      for d in ci.getUsedConstantsAsSet do
+        if !reachSeen.contains d then
+          reachWork := reachWork.push d
   if theorems < 18 then
     throwError "axiom audit vacuous: only {theorems} theorems seen"
-  logInfo m!"LeanMiriSpec.RodataZstMutLM: verified {checked} declarations ({theorems} theorems) depend only on propext, Quot.sound, Classical.choice (sorry_free=true, ofReduceBool_free=true, import_isolated=true)"
+  logInfo m!"LeanMiriSpec.RodataZstMutLM: verified {checked} declarations ({theorems} theorems) depend only on propext, Quot.sound, Classical.choice (sorry_free=true, ofReduceBool_free=true, import_isolated=true, unsafeRec_free=true)"
 
 end AxiomAudit
 
