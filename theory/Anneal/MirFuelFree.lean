@@ -12160,26 +12160,26 @@ theorem evalSliceFatPtrDerefBorrow_rvCtxAll
       (evalSliceFatPtrDerefBorrow locals mem
         parentPtr ptrSz lenSc restProj perm isMut pointeeTyOpt layouts checkPerm
         localDecls fullPlaceTyOpt checkRefElemAlign) := by
-  cases h_b : mem.borrows with
-  | cons _ _ =>
-    have hne : mem.borrows ≠ [] := by rw [h_b]; exact List.cons_ne_nil _ _
+  unfold evalSliceFatPtrDerefBorrow
+  dsimp only [Memory.withCalleeAndStack]
+  cases h_lk : lookupBorrow mem.borrows parentPtr.tag with
+  | some _ =>
+    have hne := lookupBorrow_some_ne_nil h_lk
     rcases h_mode.resolve_left hne with ⟨rfl, rfl⟩
-    rw [← h_b]; apply rvCtxAll_of_borrows_ne_nil hne
-    unfold evalSliceFatPtrDerefBorrow; dsimp only [Memory.withCalleeAndStack, Memory.withCalleeCtx]
+    apply rvCtxAll_of_borrows_ne_nil hne
+    dsimp only [Memory.withCalleeCtx]
     repeat' (first
       | with_reducible (first | exact rvCtxCS_ub | exact rvCtxCS_unsupported | exact rvCtxCS_ok rfl rfl id | exact rvCtxCS_ok rfl rfl (fun _ => List.cons_ne_nil _ _))
       | split)
-  | nil =>
-    rcases mem with ⟨nA, gl, bor, nT, cal, tr, cs0, ac0, ap, nP, cl, fp, ex, ruc⟩
-    dsimp only at h_b; subst h_b
-    unfold evalSliceFatPtrDerefBorrow
-    dsimp only [Memory.withCalleeAndStack, lookupBorrow]
+  | none =>
+    dsimp only
+    try simp only [checkTargetPlaceAlign_frameDepth]
     repeat' (first
       | contradiction
       | with_reducible (first
         | exact rvCtxAll_ub | exact rvCtxAll_unsupported
         | exact rvCtxAll_ok_same rfl rfl rfl id
-        | exact rvCtxAll_ok_mint (fun ⟨h1, h2⟩ => by subst h1; subst h2; rfl) rfl (List.cons_ne_nil _ _))
+        | exact rvCtxAll_ok_mint (fun ⟨h1, h2⟩ => by rw [h1, h2]; rfl) rfl (List.cons_ne_nil _ _))
       | split)
 
 theorem evalSliceFatPtrDerefBorrow_rvCtxCS
@@ -12847,35 +12847,16 @@ theorem evalCastPtrToPtr_rvCtxAll
     intro l p e el pb hne
     rcases h_mode.resolve_left hne with ⟨rfl, rfl⟩
     exact rvCtxAll_of_borrows_ne_nil hne (deriveStackElemThinPtr_rvCtxCS c ac ti l mem p e el pb)
-  cases h_b : mem.borrows with
-  | cons _ _ =>
-    have hne : mem.borrows ≠ [] := by rw [h_b]; exact List.cons_ne_nil _ _
-    rcases h_mode.resolve_left hne with ⟨rfl, rfl⟩
-    rw [← h_b]; apply rvCtxAll_of_borrows_ne_nil hne
-    have hDerive' : ∀ l p e el pb,
-        RvCtxCS c ac ti mem.callStack mem.borrows
-          (deriveStackElemThinPtr l { mem with callees := c, activeCallee := ac, traitImpls := ti } p e el pb)
-          (deriveStackElemThinPtr l mem p e el pb) :=
-      fun l p e el pb => deriveStackElemThinPtr_rvCtxCS c ac ti l mem p e el pb
-    dsimp only [evalCastPtrToPtr, Memory.withCalleeAndStack, Memory.withCalleeCtx]
-    repeat' (first
-      | with_reducible (first
-        | exact rvCtxCS_ub | exact rvCtxCS_unsupported | exact rvCtxCS_ok rfl rfl id
-        | exact hDerive' ..)
-      | split)
-  | nil =>
-    rcases mem with ⟨nA, gl, bor, nT, cal, tr, cs0, ac0, ap, nP, cl, fp, ex, ruc⟩
-    dsimp only at h_b; subst h_b
-    dsimp only [evalCastPtrToPtr, Memory.withCalleeAndStack, lookupBorrow]
-    rw [evalOperand_of_mode (Or.inl rfl : ([] : List BorrowEntry) = [] ∨ cs = cs0 ∧ ru = ruc)]
-    try simp only [ptrAddress?_of_mode (Or.inl rfl : ([] : List BorrowEntry) = [] ∨ cs = cs0 ∧ ru = ruc)]
-    repeat' (first
-      | contradiction
-      | with_reducible (first
-        | exact rvCtxAll_ub | exact rvCtxAll_unsupported
-        | exact rvCtxAll_ok_same rfl rfl rfl id
-        | exact rvCtxAll_ok_mint (fun ⟨h1, h2⟩ => by subst h1; subst h2; rfl) rfl (List.cons_ne_nil _ _))
-      | split)
+  dsimp only [evalCastPtrToPtr, Memory.withCalleeAndStack]
+  rw [evalOperand_of_mode h_mode]
+  try simp only [ptrAddress?_of_mode h_mode]
+  repeat' (first
+    | with_reducible (first
+      | exact rvCtxAll_ub | exact rvCtxAll_unsupported
+      | exact rvCtxAll_ok_same rfl rfl rfl id
+      | exact rvCtxAll_ok_mint (fun ⟨h1, h2⟩ => by subst h1; subst h2; rfl) rfl (List.cons_ne_nil _ _))
+    | (exact hDerive _ _ _ _ _ (lookupBorrow_some_ne_nil ‹_›))
+    | split)
 
 theorem evalCastPtrToPtr_rvCtxCS
     (c : CalleeEnv) (ac : Option CapturedMir) (ti : List TraitImplEntry)
@@ -13330,54 +13311,22 @@ theorem evalRvalue_rvCtxAll
         | with_reducible (first | exact rvCtxAll_ub | exact rvCtxAll_unsupported | exact rvCtxAll_ok_same rfl rfl rfl id)
         | split)
   | ref bk place =>
-    cases h_b : mem.borrows with
-    | cons _ _ =>
-      have hne : mem.borrows ≠ [] := by rw [h_b]; exact List.cons_ne_nil _ _
-      rcases h_mode.resolve_left hne with ⟨rfl, rfl⟩
-      rw [← h_b]; apply rvCtxAll_of_borrows_ne_nil hne
-      have hRef' : ∀ l b p rp pm ld ly,
-          RvCtxCS c ac ti mem.callStack mem.borrows
-            (evalRvalueRefDeref l b p rp pm { mem with callees := c, activeCallee := ac, traitImpls := ti } ld ly)
-            (evalRvalueRefDeref l b p rp pm mem ld ly) :=
-        fun l b p rp pm ld ly => evalRvalueRefDeref_rvCtxCS c ac ti l b p rp pm mem ld ly
-      dsimp only [evalRvalue, Memory.withCalleeAndStack, Memory.withCalleeCtx]
-      repeat' (first
-        | with_reducible (first
-          | exact rvCtxCS_ub | exact rvCtxCS_unsupported
-          | exact rvCtxCS_ok rfl rfl id
-          | exact rvCtxCS_ok rfl rfl (fun _ => List.cons_ne_nil _ _)
-          | exact hRef' ..)
-        | split)
-    | nil =>
-      rcases mem with ⟨nA, gl, bor, nT, cal, tr, cs0, ac0, ap, nP, cl, fp, ex, ruc⟩
-      dsimp only at h_b; subst h_b
-      have hRef : ∀ l b p rp pm ld ly,
-          RvCtxAll c ac ti cs ru cs0 ruc []
-            (evalRvalueRefDeref l b p rp pm
-              { nextAllocId := nA, globals := gl, borrows := [], nextTag := nT, callees := c, traitImpls := ti,
-                callStack := cs, activeCallee := ac, activeProtectors := ap, nextProtector := nP,
-                callerLocals := cl, fnPtrs := fp, exposedAllocIds := ex, rootUnwindCeiling := ru } ld ly)
-            (evalRvalueRefDeref l b p rp pm
-              { nextAllocId := nA, globals := gl, borrows := [], nextTag := nT, callees := cal, traitImpls := tr,
-                callStack := cs0, activeCallee := ac0, activeProtectors := ap, nextProtector := nP,
-                callerLocals := cl, fnPtrs := fp, exposedAllocIds := ex, rootUnwindCeiling := ruc } ld ly) :=
-        fun l b p rp pm ld ly =>
-          evalRvalueRefDeref_rvCtxAll c ac ti cs ru l b p rp pm
-            { nextAllocId := nA, globals := gl, borrows := [], nextTag := nT, callees := cal, traitImpls := tr,
-              callStack := cs0, activeCallee := ac0, activeProtectors := ap, nextProtector := nP,
-              callerLocals := cl, fnPtrs := fp, exposedAllocIds := ex, rootUnwindCeiling := ruc } ld ly (Or.inl rfl)
-      dsimp only [evalRvalue, Memory.withCalleeAndStack, lookupBorrow]
-      try simp only [evalOperand_of_mode (Or.inl rfl : ([] : List BorrowEntry) = [] ∨ cs = cs0 ∧ ru = ruc)]
-      try simp only [evalPlaceRead_of_mode (Or.inl rfl : ([] : List BorrowEntry) = [] ∨ cs = cs0 ∧ ru = ruc)]
-      try simp only [checkTargetPlaceAlign_frameDepth]
-      repeat' (first
-        | contradiction
-        | with_reducible (first
-          | exact rvCtxAll_ub | exact rvCtxAll_unsupported
-          | exact rvCtxAll_ok_same rfl rfl rfl id
-          | exact rvCtxAll_ok_mint (fun ⟨h1, h2⟩ => by subst h1; subst h2; rfl) rfl (List.cons_ne_nil _ _)
-          | exact hRef ..)
-        | split)
+    have hRef : ∀ l b p rp pm ld ly,
+        RvCtxAll c ac ti cs ru mem.callStack mem.rootUnwindCeiling mem.borrows
+          (evalRvalueRefDeref l b p rp pm { mem with callees := c, activeCallee := ac, traitImpls := ti, callStack := cs, rootUnwindCeiling := ru } ld ly)
+          (evalRvalueRefDeref l b p rp pm mem ld ly) :=
+      fun l b p rp pm ld ly => evalRvalueRefDeref_rvCtxAll c ac ti cs ru l b p rp pm mem ld ly h_mode
+    dsimp only [evalRvalue, Memory.withCalleeAndStack]
+    try simp only [evalOperand_of_mode h_mode]
+    try simp only [evalPlaceRead_of_mode h_mode]
+    try simp only [checkTargetPlaceAlign_frameDepth]
+    repeat' (first
+      | with_reducible (first
+        | exact rvCtxAll_ub | exact rvCtxAll_unsupported
+        | exact rvCtxAll_ok_same rfl rfl rfl id
+        | exact rvCtxAll_ok_mint (fun ⟨h1, h2⟩ => by subst h1; subst h2; rfl) rfl (List.cons_ne_nil _ _)
+        | exact hRef ..)
+      | split)
   | threadLocalRef _ => exact rvCtxAll_unsupported
   | rawPtr mutab place =>
     exact evalRvalueRawPtr_rvCtxAll c ac ti cs ru locals mutab place mem localDecls layouts h_mode
@@ -13545,36 +13494,18 @@ theorem evalRvalue_rvCtxAll
   | shallowInitBox op contentTy =>
     exact evalShallowInitBox_rvCtxAll c ac ti cs ru locals op contentTy mem localDecls layouts h_mode
   | copyForDeref place =>
-    cases h_b : mem.borrows with
-    | cons _ _ =>
-      have hne : mem.borrows ≠ [] := by rw [h_b]; exact List.cons_ne_nil _ _
-      rcases h_mode.resolve_left hne with ⟨rfl, rfl⟩
-      rw [← h_b]; apply rvCtxAll_of_borrows_ne_nil hne
-      dsimp only [evalRvalue, Memory.withCalleeAndStack, Memory.withCalleeCtx]
-      cases evalOperand locals (.copy place) mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack <;>
-        repeat' (first
-          | with_reducible (first
-            | exact rvCtxCS_ub | exact rvCtxCS_unsupported
-            | exact rvCtxCS_ok rfl rfl id
-            | exact rvCtxCS_ok rfl rfl (fun _ => List.cons_ne_nil _ _)
-            | exact rvCtxCS_ok rfl rfl freezeDerefReadBorrowsAt_ne_nil
-            | exact rvCtxCS_ok rfl rfl (fun _ => freezeDerefReadBorrowsAt_ne_nil (List.cons_ne_nil _ _))
-            | exact rvCtxCS_ok rfl rfl (fun _ => freezeTreeBorrowsOnReadAtProj_ne_nil (List.cons_ne_nil _ _)))
-          | split)
-    | nil =>
-      rcases mem with ⟨nA, gl, bor, nT, cal, tr, cs0, ac0, ap, nP, cl, fp, ex, ruc⟩
-      dsimp only at h_b; subst h_b
-      dsimp only [evalRvalue, Memory.withCalleeAndStack, lookupBorrow,
-        freezeDerefReadBorrowsAt, freezeTreeBorrowsOnReadAtProj]
-      rw [evalOperand_of_mode (Or.inl rfl : ([] : List BorrowEntry) = [] ∨ cs = cs0 ∧ ru = ruc)]
-      cases evalOperand locals (.copy place) [] gl layouts cl localDecls cs0 <;>
-        repeat' (first
-          | contradiction
-          | with_reducible (first
-            | exact rvCtxAll_ub | exact rvCtxAll_unsupported
-            | exact rvCtxAll_ok_same rfl rfl rfl id
-            | exact rvCtxAll_ok_mint (fun ⟨h1, h2⟩ => by subst h1; subst h2; rfl) rfl (List.cons_ne_nil _ _))
-          | split)
+    dsimp only [evalRvalue, Memory.withCalleeAndStack]
+    rw [evalOperand_of_mode h_mode]
+    cases evalOperand locals (.copy place) mem.borrows mem.globals layouts mem.callerLocals localDecls mem.callStack <;>
+      repeat' (first
+        | with_reducible (first
+          | exact rvCtxAll_ub | exact rvCtxAll_unsupported
+          | exact rvCtxAll_ok_same rfl rfl rfl id
+          | exact rvCtxAll_ok_same rfl rfl rfl freezeDerefReadBorrowsAt_ne_nil
+          | exact rvCtxAll_ok_mint (fun ⟨h1, h2⟩ => by subst h1; subst h2; rfl) rfl (List.cons_ne_nil _ _)
+          | exact rvCtxAll_ok_mint (fun ⟨h1, h2⟩ => by subst h1; subst h2; rfl) rfl (freezeDerefReadBorrowsAt_ne_nil (List.cons_ne_nil _ _))
+          | exact rvCtxAll_ok_mint (fun ⟨h1, h2⟩ => by subst h1; subst h2; rfl) rfl (freezeTreeBorrowsOnReadAtProj_ne_nil (List.cons_ne_nil _ _)))
+        | split)
   | wrapUnsafeBinder op targetTy =>
     exact evalWrapUnsafeBinder_rvCtxAll c ac ti cs ru locals op targetTy mem localDecls layouts h_mode
 

@@ -3117,12 +3117,48 @@ theorem LiftLensOperands.evalOperands_eq
     dsimp only
     rw [hEval₂]
 
-theorem LiftLensRvalue.evalRvalue_eq
+private theorem evalScalarBinOp_offset_ne_ok
+    {lhs rhs : ScalarInt} {locals : List LocalSlot} {mem : Memory} {isSigned : Bool}
+    {v : Value} {locals' : List LocalSlot} {mem' : Memory}
+    (h : evalScalarBinOp .offset lhs rhs locals mem isSigned = .ok v locals' mem') :
+    False := by
+  unfold evalScalarBinOp at h
+  cases h1 : Nat.beq lhs.sizeBytes 0 <;> rw [h1] at h
+  · dsimp only at h; cases h2 : Nat.beq lhs.sizeBytes rhs.sizeBytes <;> rw [h2] at h <;> cases h
+  · cases h
+
+private theorem LiftLensRvalue.evalRvalue_eq_core
     {localDecls : List LocalDecl} {layouts : LayoutTable}
     {env env' : PureEnv} {entries : List (RawPtrVal × Value)}
     {rv : Rvalue} {v : Value} {m : Memory}
     (h : LiftLensRvalue localDecls layouts env entries rv v env')
-    (hInv : SepLensStateInv env.length entries m) :
+    (hCS : m.callStack = [])
+    (hDerefFn : ∀ {e e' op val}, e.length = env.length →
+      LiftDerefRead e entries op val e' →
+      evalOperand e op m.borrows m.globals layouts m.callerLocals localDecls = .ok val e' ∧
+      e' = e ∧
+      ∀ loc restProj,
+        (op = .copy { local_ := loc, projection := .deref :: restProj } ∨
+         op = .move { local_ := loc, projection := .deref :: restProj }) →
+        derefReadTreeUB e loc restProj m.borrows m.activeProtectors = false ∧
+        freezeDerefReadBorrowsAt e loc restProj m.borrows m.activeProtectors = m.borrows)
+    (hFieldFn : ∀ {e e' op val}, e.length = env.length →
+      LiftDerefFieldRead e entries op val e' →
+      evalOperand e op m.borrows m.globals layouts m.callerLocals localDecls = .ok val e' ∧
+      e' = e ∧
+      ∀ loc restProj,
+        (op = .copy { local_ := loc, projection := .deref :: restProj } ∨
+         op = .move { local_ := loc, projection := .deref :: restProj }) →
+        derefReadTreeUB e loc restProj m.borrows m.activeProtectors = false ∧
+        freezeDerefReadBorrowsAt e loc restProj m.borrows m.activeProtectors = m.borrows)
+    (hOpFn : ∀ {e e' op val}, e.length = env.length →
+      LiftLensOperandAny localDecls layouts e entries op val e' →
+      evalOperand e op m.borrows m.globals layouts m.callerLocals localDecls = .ok val e' ∧
+      e'.length = e.length)
+    (hOpsFn : ∀ {e e' ops vals}, e.length = env.length →
+      LiftLensOperands localDecls layouts e entries ops vals e' →
+      evalOperands e ops m.borrows m.globals layouts m.callerLocals localDecls = .ok vals e' ∧
+      e'.length = e.length) :
     evalRvalue env rv m localDecls layouts = .ok v env' m ∧
     env'.length = env.length := by
   cases h with
@@ -3130,16 +3166,15 @@ theorem LiftLensRvalue.evalRvalue_eq
     rcases hOp.evalOperand_eq m.borrows m.globals m.callerLocals with
       ⟨hEval, hLen⟩
     refine ⟨?_, hLen⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
+    unfold evalRvalue; rw [hCS]
     simp only [hEval]
     rw [hVal]
     cases hOp <;> cases m.borrows <;> rfl
   | use_deref hDeref hVal =>
-    rcases hDeref.evalOperand_and_freeze_eq hInv layouts localDecls with
-      ⟨hEval, hEnvEq, hFreeze⟩
+    rcases hDerefFn rfl hDeref with ⟨hEval, hEnvEq, hFreeze⟩
     subst hEnvEq
     refine ⟨?_, rfl⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
+    unfold evalRvalue; rw [hCS]
     simp only [hEval]
     rw [hVal]
     dsimp only
@@ -3153,10 +3188,7 @@ theorem LiftLensRvalue.evalRvalue_eq
         | cons b₂ rest =>
           rcases hFreeze _ [] (Or.inl rfl) with ⟨hNoUb, hFr⟩
           rw [hB] at hNoUb hFr
-          dsimp only
-          rw [hNoUb]
-          dsimp only
-          rw [hFr, ← hB, ← hInv.callStack_nil]
+          dsimp only; rw [hNoUb]; dsimp only; rw [hFr, ← hB, ← hCS]
     | move_deref _ _ _ =>
       cases hB : m.borrows with
       | nil => rfl
@@ -3166,16 +3198,12 @@ theorem LiftLensRvalue.evalRvalue_eq
         | cons b₂ rest =>
           rcases hFreeze _ [] (Or.inr rfl) with ⟨hNoUb, hFr⟩
           rw [hB] at hNoUb hFr
-          dsimp only
-          rw [hNoUb]
-          dsimp only
-          rw [hFr, ← hB, ← hInv.callStack_nil]
+          dsimp only; rw [hNoUb]; dsimp only; rw [hFr, ← hB, ← hCS]
   | use_deref_field hField hVal =>
-    rcases hField.evalOperand_and_freeze_eq hInv layouts localDecls with
-      ⟨hEval, hEnvEq, hFreeze⟩
+    rcases hFieldFn rfl hField with ⟨hEval, hEnvEq, hFreeze⟩
     subst hEnvEq
     refine ⟨?_, rfl⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
+    unfold evalRvalue; rw [hCS]
     simp only [hEval]
     rw [hVal]
     dsimp only
@@ -3189,10 +3217,7 @@ theorem LiftLensRvalue.evalRvalue_eq
         | cons b₂ rest =>
           rcases hFreeze _ _ (Or.inl rfl) with ⟨hNoUb, hFr⟩
           rw [hB] at hNoUb hFr
-          dsimp only
-          rw [hNoUb]
-          dsimp only
-          rw [hFr, ← hB, ← hInv.callStack_nil]
+          dsimp only; rw [hNoUb]; dsimp only; rw [hFr, ← hB, ← hCS]
     | move_deref_field _ _ _ =>
       cases hB : m.borrows with
       | nil => rfl
@@ -3202,19 +3227,15 @@ theorem LiftLensRvalue.evalRvalue_eq
         | cons b₂ rest =>
           rcases hFreeze _ _ (Or.inr rfl) with ⟨hNoUb, hFr⟩
           rw [hB] at hNoUb hFr
-          dsimp only
-          rw [hNoUb]
-          dsimp only
-          rw [hFr, ← hB, ← hInv.callStack_nil]
+          dsimp only; rw [hNoUb]; dsimp only; rw [hFr, ← hB, ← hCS]
   | copyForDeref_deref hGetPtr hLookVal hInit =>
     have hDeref :
         LiftDerefRead env entries
           (.copy { local_ := _, projection := [.deref] }) v env :=
       .copy_deref hGetPtr hLookVal hInit
-    rcases hDeref.evalOperand_and_freeze_eq hInv layouts localDecls with
-      ⟨hEval, _, hFreeze⟩
+    rcases hDerefFn rfl hDeref with ⟨hEval, _, hFreeze⟩
     refine ⟨?_, rfl⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
+    unfold evalRvalue; rw [hCS]
     simp only [hEval]
     cases hB : m.borrows with
     | nil => rfl
@@ -3224,65 +3245,51 @@ theorem LiftLensRvalue.evalRvalue_eq
       | cons b₂ rest =>
         rcases hFreeze _ [] (Or.inl rfl) with ⟨hNoUb, hFr⟩
         rw [hB] at hNoUb hFr
-        dsimp only
-        rw [hNoUb]
-        dsimp only
-        rw [hFr, ← hB, ← hInv.callStack_nil]
+        dsimp only; rw [hNoUb]; dsimp only; rw [hFr, ← hB, ← hCS]
   | binaryOp hLhs hRhs hEvalOp =>
-    rcases hLhs.evalOperand_eq hInv with ⟨hEval₁, hLen₁⟩
-    rcases hRhs.evalOperand_eq (by rw [hLen₁]; exact hInv) with
-      ⟨hEval₂, hLen₂⟩
+    rcases hOpFn rfl hLhs with ⟨hEval₁, hLen₁⟩
+    rcases hOpFn hLen₁ hRhs with ⟨hEval₂, hLen₂⟩
     refine ⟨?_, hLen₂.trans hLen₁⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval₁]
-    dsimp only
-    rw [hEval₂]
-    dsimp only
+    unfold evalRvalue; rw [hCS]
+    dsimp only; rw [hEval₁]; dsimp only; rw [hEval₂]; dsimp only
     split
-    · have hBad := hEvalOp m
-      unfold evalScalarBinOp at hBad
-      repeat' split at hBad
-      all_goals contradiction
+    · exact False.elim (evalScalarBinOp_offset_ne_ok (hEvalOp m))
     · exact hEvalOp m
   | unaryOp_not hOp hNot =>
-    rcases hOp.evalOperand_eq hInv with ⟨hEval, hLen⟩
+    rcases hOpFn rfl hOp with ⟨hEval, hLen⟩
     refine ⟨?_, hLen⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval]
-    exact hNot m
+    unfold evalRvalue; rw [hCS]; dsimp only; rw [hEval]; exact hNot m
   | unaryOp_neg hOp hSz =>
-    rcases hOp.evalOperand_eq hInv with ⟨hEval, hLen⟩
+    rcases hOpFn rfl hOp with ⟨hEval, hLen⟩
     refine ⟨?_, hLen⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval]
-    dsimp only
-    rw [hSz]
+    unfold evalRvalue; rw [hCS]; dsimp only; rw [hEval]; dsimp only; rw [hSz]
   | cast_intToInt hOp hSz hTarget =>
-    rcases hOp.evalOperand_eq hInv with ⟨hEval, hLen⟩
+    rcases hOpFn rfl hOp with ⟨hEval, hLen⟩
     refine ⟨?_, hLen⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval]
-    dsimp only
-    rw [hSz, hTarget]
-    rfl
-  | tuple_nil =>
-    exact ⟨rfl, rfl⟩
+    unfold evalRvalue; rw [hCS]; dsimp only; rw [hEval]; dsimp only; rw [hSz, hTarget]; rfl
+  | tuple_nil => exact ⟨rfl, rfl⟩
   | aggregate_tuple hOps =>
-    rcases hOps.evalOperands_eq hInv with ⟨hEval, hLen⟩
+    rcases hOpsFn rfl hOps with ⟨hEval, hLen⟩
     refine ⟨?_, hLen⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval]
+    unfold evalRvalue; rw [hCS]; dsimp only; rw [hEval]
   | aggregate_adt hOps =>
-    rcases hOps.evalOperands_eq hInv with ⟨hEval, hLen⟩
+    rcases hOpsFn rfl hOps with ⟨hEval, hLen⟩
     refine ⟨?_, hLen⟩
-    unfold evalRvalue evalAggregateAdt; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval]
+    unfold evalRvalue evalAggregateAdt; rw [hCS]; dsimp only; rw [hEval]
+
+theorem LiftLensRvalue.evalRvalue_eq
+    {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {env env' : PureEnv} {entries : List (RawPtrVal × Value)}
+    {rv : Rvalue} {v : Value} {m : Memory}
+    (h : LiftLensRvalue localDecls layouts env entries rv v env')
+    (hInv : SepLensStateInv env.length entries m) :
+    evalRvalue env rv m localDecls layouts = .ok v env' m ∧
+    env'.length = env.length :=
+  h.evalRvalue_eq_core hInv.callStack_nil
+    (fun hLen hd => hd.evalOperand_and_freeze_eq (hLen ▸ hInv) layouts localDecls)
+    (fun hLen hf => hf.evalOperand_and_freeze_eq (hLen ▸ hInv) layouts localDecls)
+    (fun hLen ho => ho.evalOperand_eq (hLen ▸ hInv))
+    (fun hLen hos => hos.evalOperands_eq (hLen ▸ hInv))
 
 theorem SepLensStateInv.updateDeref
     {frameLen : Nat} {entries : List (RawPtrVal × Value)} {m : Memory}
@@ -3359,6 +3366,309 @@ Explicit-memory soundness of projected dereference field writes
 `((*ptrLoc).fieldIdx) = rv` (`LiftDerefWrite.field`): under `SepLensStateInv`,
 `evalStmt` steps to the memory whose caller slot `rp.allocId` holds `newAgg`.
 -/
+private theorem evalStmt_assign_deref_caller_step
+    {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {s : MachineState} {ptrLoc : Local} {proj : List ProjectionElem}
+    {rv : Rvalue} {sp : String} {val : Value} {env' : PureEnv}
+    {callerLocals' : List LocalSlot}
+    (hCS : s.memory.callStack = [])
+    (hEvalRv : evalRvalue s.frame.locals rv s.memory localDecls layouts = .ok val env' s.memory)
+    (hPlaceUb :
+      evalPlaceWrite env' s.memory.borrows
+        { local_ := ptrLoc, projection := .deref :: proj } val
+        s.memory.activeProtectors localDecls layouts = .ub)
+    (hZst :
+      zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
+        { local_ := ptrLoc, projection := .deref :: proj } val
+        localDecls layouts = false)
+    (hCLNe : s.memory.callerLocals ≠ [])
+    (hCallerOk :
+      evalCallerPlaceWrite env' s.memory.callerLocals s.memory.borrows
+        { local_ := ptrLoc, projection := .deref :: proj } val
+        s.memory.activeProtectors = .ok callerLocals')
+    (hNoTreeUb :
+      derefWriteTreeUB env' s.memory.borrows
+        { local_ := ptrLoc, projection := .deref :: proj } = false)
+    (hInval :
+      invalidateDerefWriteBorrows env' s.memory.borrows
+        { local_ := ptrLoc, projection := .deref :: proj } proj
+        s.memory.callerLocals = s.memory.borrows) :
+    evalStmt s
+      { kind := .assign { local_ := ptrLoc, projection := .deref :: proj } rv, span := sp }
+      localDecls layouts =
+      MirStepNode.step (advanceStmt s env' { s.memory with callerLocals := callerLocals' }) := by
+  unfold evalStmt
+  dsimp only
+  rw [hEvalRv]
+  dsimp only
+  rw [hCS, hPlaceUb]
+  dsimp only
+  rw [hZst]
+  dsimp only
+  cases hCL : s.memory.callerLocals with
+  | nil => exact False.elim (hCLNe hCL)
+  | cons _ _ =>
+    dsimp only
+    rw [← hCL, hCallerOk]
+    dsimp only
+    rw [hNoTreeUb]
+    dsimp only
+    rw [hInval, ← hCS]
+
+private theorem evalPlaceWrite_deref_ub_of_target_none
+    {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {env' : PureEnv} {borrows : List BorrowEntry} {activeProtectors : List Nat}
+    {ptrLoc : Local} {proj : List ProjectionElem} {val : Value}
+    {rp : RawPtrVal} {entry : BorrowEntry}
+    (hGetPtr : get? env' ptrLoc = .some (.init rp.toMirValue))
+    (hLookB : lookupBorrow borrows rp.tag = .some entry)
+    (hPerm : entry.perm = .active)
+    (hOff : rp.offset = 0)
+    (hEnv₁None : get? env' entry.targetLocal = .none)
+    (hP : entry.targetProjection = [] ∨ ∃ oIdx oTy, entry.targetProjection = [.field oIdx oTy])
+    (hProj : proj = [] ∨ ∃ sIdx sTy, proj = [.field sIdx sTy]) :
+    evalPlaceWrite env' borrows { local_ := ptrLoc, projection := .deref :: proj } val
+      activeProtectors localDecls layouts = .ub := by
+  have hWriteLocalUb :
+      writePlaceValue env' borrows { local_ := ptrLoc, projection := .deref :: proj } val
+        localDecls layouts = .ub := by
+    unfold writePlaceValue
+    simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+      _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
+    cases localDecls with
+    | nil =>
+      rcases hProj with rfl | ⟨sIdx, sTy, rfl⟩ <;>
+        rcases hP with hP | ⟨oIdx, oTy, hP⟩
+      · simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hP]; rw [hEnv₁None]
+      · simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hP, hOff, hEnv₁None]
+      · simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hP]; rw [hEnv₁None]
+      · simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hP, hOff, hEnv₁None]
+    | cons _ _ =>
+      simp only [hGetPtr, ProvenancePtr.tag, hLookB, hPerm]
+      unfold writeStackThinPtrTypedDeref activeFrameTargetLocals?
+      dsimp only; rw [hEnv₁None]
+      rcases hProj with rfl | ⟨sIdx, sTy, rfl⟩
+      · split
+        · rfl
+        · cases val <;> rfl
+      · split <;> rfl
+  unfold evalPlaceWrite
+  cases activeProtectors with
+  | nil => exact hWriteLocalUb
+  | cons _ _ => dsimp only; rw [hWriteLocalUb]; split <;> rfl
+
+private theorem evalStmt_deref_write_field_root_core
+    {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {env' : PureEnv} {ptrLoc : Local} {fieldIdx : FieldIdx} {fieldTy : Ty}
+    {rv : Rvalue} {sp : String} {rp : RawPtrVal}
+    {oldAgg fieldVal newAgg : Value} {s : MachineState}
+    (hCS : s.memory.callStack = [])
+    (hEvalRv : evalRvalue s.frame.locals rv s.memory localDecls layouts = .ok fieldVal env' s.memory)
+    (hGetPtr : get? env' ptrLoc = .some (.init rp.toMirValue))
+    (hWriteProj : writeProjectedValue env' oldAgg [.field fieldIdx fieldTy] fieldVal = .ok newAgg)
+    (hOff : rp.offset = 0)
+    (hAbove : env'.length ≤ rp.allocId)
+    (hCaller : get? s.memory.callerLocals rp.allocId = .some (.init oldAgg))
+    (hExcl : TreeExclusiveBorrow rp s.memory) :
+    evalStmt s
+      { kind := .assign { local_ := ptrLoc, projection := [.deref, .field fieldIdx fieldTy] } rv, span := sp }
+      localDecls layouts =
+      MirStepNode.step (advanceStmt s env'
+        { s.memory with callerLocals := s.memory.callerLocals.set rp.allocId (.init newAgg) }) := by
+  rcases hExcl.lookup_active with ⟨entry, hLookB, hT, hP, hPerm, hRO, hRL⟩
+  have hEnv₁None : get? env' entry.targetLocal = .none := by
+    rw [hT]; exact get?_eq_none_of_le hAbove
+  have hEvalPlaceWriteUb :=
+    evalPlaceWrite_deref_ub_of_target_none (localDecls := localDecls) (layouts := layouts)
+      (activeProtectors := s.memory.activeProtectors) (val := fieldVal)
+      hGetPtr hLookB hPerm hOff hEnv₁None (Or.inl hP) (Or.inr ⟨fieldIdx, fieldTy, rfl⟩)
+  have hLtCaller : rp.allocId < s.memory.callerLocals.length :=
+    (List.getElem?_eq_some_iff.mp hCaller).1
+  have hSetCaller :
+      set? s.memory.callerLocals rp.allocId (.init newAgg) =
+        .some (s.memory.callerLocals.set rp.allocId (.init newAgg)) := by
+    unfold set?; simp [hLtCaller]
+  have hWriteCallerOk :
+      writeCallerPlaceValue env' s.memory.callerLocals s.memory.borrows
+        { local_ := ptrLoc, projection := [.deref, .field fieldIdx fieldTy] } fieldVal =
+        .ok (s.memory.callerLocals.set rp.allocId (.init newAgg)) := by
+    unfold writeCallerPlaceValue
+    simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+      _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
+    simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hEnv₁None, hP]
+    rw [hT, hCaller]; dsimp only; rw [hWriteProj]; dsimp only; rw [hSetCaller]
+  have hEvalCallerOk :
+      evalCallerPlaceWrite env' s.memory.callerLocals s.memory.borrows
+        { local_ := ptrLoc, projection := [.deref, .field fieldIdx fieldTy] } fieldVal
+        s.memory.activeProtectors =
+        .ok (s.memory.callerLocals.set rp.allocId (.init newAgg)) := by
+    unfold evalCallerPlaceWrite
+    cases s.memory.activeProtectors with
+    | nil => exact hWriteCallerOk
+    | cons pHead pTail =>
+      simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+        _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
+      rw [hGetPtr]; dsimp only [ProvenancePtr.tag]; rw [hLookB]
+      cases hB : s.memory.borrows with
+      | nil => have hLookNil := hLookB; rw [hB] at hLookNil; nomatch hLookNil
+      | cons b₁ tl =>
+        cases tl with
+        | nil =>
+          have hLookSingle := hLookB; rw [hB] at hLookSingle; dsimp only
+          rw [hasProtectedWriteConflict_singleton_eq_false hLookSingle hPerm]
+          dsimp only; rw [← hB]; exact hWriteCallerOk
+        | cons b₂ rest =>
+          dsimp only; rw [resolveDerefWriteFullProj_nil_field hP]
+          have hNoConflict :
+              hasProtectedTreeWriteConflict (b₁ :: b₂ :: rest) (b₁ :: b₂ :: rest) (pHead :: pTail)
+                entry.targetLocal (.some rp.tag) [.field fieldIdx fieldTy]
+                entry.rangeOffset entry.rangeLen entry.targetFrameDepth = false := by
+            rw [hT, ← hB]
+            exact hasProtectedTreeWriteConflict_eq_false_of_tree
+              s.memory.borrows s.memory.borrows (pHead :: pTail) _ _ _ hExcl.ancestors_active_or_disabled
+          rw [hNoConflict]; dsimp only; rw [← hB]; exact hWriteCallerOk
+  have hInvalEq :
+      invalidateDerefWriteBorrows env' s.memory.borrows
+        { local_ := ptrLoc, projection := [.deref, .field fieldIdx fieldTy] }
+        [.field fieldIdx fieldTy] s.memory.callerLocals = s.memory.borrows := by
+    unfold invalidateDerefWriteBorrows
+    simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+      _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
+    cases hB : s.memory.borrows with
+    | nil => rfl
+    | cons b₁ tl =>
+      cases tl with
+      | nil =>
+        have hLookSingle := hLookB; rw [hB] at hLookSingle
+        rw [hGetPtr]; dsimp only [ProvenancePtr.tag]; rw [hLookSingle]; dsimp only
+        rw [resolveDerefWriteFullProj_nil_field hP]; dsimp only
+        have hExclSingle :
+            ∀ b ∈ [b₁], b.targetLocal = rp.allocId →
+              (b.tag = rp.tag ∧ b.perm = .active) ∨ b.perm = .disabled := by
+          intro b hb _
+          rcases lookupBorrow_mem_and_tag hLookSingle with ⟨hMemE, hTagE⟩
+          rcases List.mem_singleton.mp hb with rfl
+          rw [← List.mem_singleton.mp hMemE]; exact Or.inl ⟨hTagE, hPerm⟩
+        rw [hT]; exact invalidateConflictingBorrowsAtProj_eq_self_of_exclusive _ _ _ hExclSingle
+      | cons b₂ rest =>
+        have hLookMany := hLookB; rw [hB] at hLookMany
+        rw [hGetPtr]; dsimp only [ProvenancePtr.tag]; rw [hLookMany]; dsimp only
+        rw [resolveDerefWriteFullProj_nil_field hP, hT, ← hB]
+        exact invalidateTreeBorrowsAtProj_eq_self_of_tree
+          s.memory.borrows s.memory.borrows _ _ _ hExcl.ancestors_active_or_disabled
+  exact evalStmt_assign_deref_caller_step hCS hEvalRv hEvalPlaceWriteUb rfl
+    (fun hCL => by rw [hCL] at hCaller; cases hCaller) hEvalCallerOk
+    (derefWriteTreeUB_eq_false_of_no_ancestor_ub hGetPtr hLookB (hExcl.no_ancestor_write_ub entry hLookB))
+    hInvalEq
+
+private theorem evalStmt_deref_write_root_core
+    {localDecls : List LocalDecl} {layouts : LayoutTable}
+    {env' : PureEnv} {ptrLoc : Local} {rv : Rvalue} {sp : String} {rp : RawPtrVal}
+    {oldVal newVal : Value} {s : MachineState}
+    (hCS : s.memory.callStack = [])
+    (hEvalRv : evalRvalue s.frame.locals rv s.memory localDecls layouts = .ok newVal env' s.memory)
+    (hGetPtr : get? env' ptrLoc = .some (.init rp.toMirValue))
+    (hOff : rp.offset = 0)
+    (hAbove : env'.length ≤ rp.allocId)
+    (hCaller : get? s.memory.callerLocals rp.allocId = .some (.init oldVal))
+    (hExcl : TreeExclusiveBorrow rp s.memory) :
+    evalStmt s
+      { kind := .assign { local_ := ptrLoc, projection := [.deref] } rv, span := sp }
+      localDecls layouts =
+      MirStepNode.step (advanceStmt s env'
+        { s.memory with callerLocals := s.memory.callerLocals.set rp.allocId (.init newVal) }) := by
+  rcases hExcl.lookup_active with ⟨entry, hLookB, hT, hP, hPerm, hRO, hRL⟩
+  have hEnv₁None : get? env' entry.targetLocal = .none := by
+    rw [hT]; exact get?_eq_none_of_le hAbove
+  have hEvalPlaceWriteUb :=
+    evalPlaceWrite_deref_ub_of_target_none (localDecls := localDecls) (layouts := layouts)
+      (activeProtectors := s.memory.activeProtectors) (val := newVal)
+      hGetPtr hLookB hPerm hOff hEnv₁None (Or.inl hP) (Or.inl rfl)
+  have hLtCaller : rp.allocId < s.memory.callerLocals.length :=
+    (List.getElem?_eq_some_iff.mp hCaller).1
+  have hSetCaller :
+      set? s.memory.callerLocals rp.allocId (.init newVal) =
+        .some (s.memory.callerLocals.set rp.allocId (.init newVal)) := by
+    unfold set?; simp [hLtCaller]
+  have hWriteCallerOk :
+      writeCallerPlaceValue env' s.memory.callerLocals s.memory.borrows
+        { local_ := ptrLoc, projection := [.deref] } newVal =
+        .ok (s.memory.callerLocals.set rp.allocId (.init newVal)) := by
+    unfold writeCallerPlaceValue
+    simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+      _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
+    simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hEnv₁None, hP]
+    rw [hT, hCaller, hSetCaller]
+  have hEvalCallerOk :
+      evalCallerPlaceWrite env' s.memory.callerLocals s.memory.borrows
+        { local_ := ptrLoc, projection := [.deref] } newVal s.memory.activeProtectors =
+        .ok (s.memory.callerLocals.set rp.allocId (.init newVal)) := by
+    unfold evalCallerPlaceWrite
+    cases s.memory.activeProtectors with
+    | nil => exact hWriteCallerOk
+    | cons pHead pTail =>
+      simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+        _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
+      rw [hGetPtr]; dsimp only [ProvenancePtr.tag]; rw [hLookB]
+      cases hB : s.memory.borrows with
+      | nil => have hLookNil := hLookB; rw [hB] at hLookNil; nomatch hLookNil
+      | cons b₁ tl =>
+        cases tl with
+        | nil =>
+          have hLookSingle := hLookB; rw [hB] at hLookSingle; dsimp only
+          rw [hasProtectedWriteConflict_singleton_eq_false hLookSingle hPerm]
+          dsimp only; rw [← hB]; exact hWriteCallerOk
+        | cons b₂ rest =>
+          dsimp only; rw [resolveDerefWriteFullProj_nil_nil hP]
+          have hNoConflict :
+              hasProtectedTreeWriteConflict (b₁ :: b₂ :: rest) (b₁ :: b₂ :: rest) (pHead :: pTail)
+                entry.targetLocal (.some rp.tag) []
+                entry.rangeOffset entry.rangeLen entry.targetFrameDepth = false := by
+            rw [hT, ← hB]
+            exact hasProtectedTreeWriteConflict_eq_false_of_tree
+              s.memory.borrows s.memory.borrows (pHead :: pTail) _ _ _ hExcl.ancestors_active_or_disabled
+          rw [hNoConflict]; dsimp only; rw [← hB]; exact hWriteCallerOk
+  have hInvalEq :
+      invalidateDerefWriteBorrows env' s.memory.borrows
+        { local_ := ptrLoc, projection := [.deref] } [] s.memory.callerLocals = s.memory.borrows := by
+    unfold invalidateDerefWriteBorrows
+    simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+      _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
+    cases hB : s.memory.borrows with
+    | nil => rfl
+    | cons b₁ tl =>
+      cases tl with
+      | nil =>
+        have hLookSingle := hLookB; rw [hB] at hLookSingle
+        rw [hGetPtr]; dsimp only [ProvenancePtr.tag]; rw [hLookSingle]; dsimp only
+        rw [resolveDerefWriteFullProj_nil_nil hP, hRL]; dsimp only
+        have hExclSingle :
+            ∀ b ∈ [b₁], b.targetLocal = rp.allocId →
+              (b.tag = rp.tag ∧ b.perm = .active ∧ b.targetProjection = [] ∧
+                b.rangeOffset = 0 ∧ b.rangeLen = 0) ∨ b.perm = .disabled := by
+          intro b hb _
+          rcases lookupBorrow_mem_and_tag hLookSingle with ⟨hMemE, hTagE⟩
+          rcases List.mem_singleton.mp hb with rfl
+          rw [← List.mem_singleton.mp hMemE]; exact Or.inl ⟨hTagE, hPerm, hP, hRO, hRL⟩
+        rw [hT]; exact invalidateConflictingBorrows_eq_self_of_exclusive hExclSingle
+      | cons b₂ rest =>
+        have hLookMany := hLookB; rw [hB] at hLookMany
+        rw [hGetPtr]; dsimp only [ProvenancePtr.tag]; rw [hLookMany]; dsimp only
+        rw [resolveDerefWriteFullProj_nil_nil hP, hT, ← hB]
+        exact invalidateTreeBorrowsAtProj_eq_self_of_tree
+          s.memory.borrows s.memory.borrows _ _ _ hExcl.ancestors_active_or_disabled
+  have hZstFalse :
+      zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
+        { local_ := ptrLoc, projection := [.deref] } newVal localDecls layouts = false := by
+    unfold zeroSizedNonBorrowDerefWriteOk
+    simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
+      _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr
+    simp [stripTransparentProjections, hGetPtr, ProvenancePtr.tag, hLookB]
+  exact evalStmt_assign_deref_caller_step hCS hEvalRv hEvalPlaceWriteUb hZstFalse
+    (fun hCL => by rw [hCL] at hCaller; cases hCaller) hEvalCallerOk
+    (derefWriteTreeUB_eq_false_of_no_ancestor_ub hGetPtr hLookB (hExcl.no_ancestor_write_ub entry hLookB))
+    hInvalEq
+
 theorem LiftDerefWrite.evalStmt_field_eq
     {localDecls : List LocalDecl} {layouts : LayoutTable}
     {env env' : PureEnv} {entries : List (RawPtrVal × Value)}
@@ -3386,202 +3696,10 @@ theorem LiftDerefWrite.evalStmt_field_eq
           callerLocals :=
             s.memory.callerLocals.set rp.allocId (.init newAgg) }) := by
   rcases hRv.evalRvalue_eq hInv with ⟨hEvalRv, hLen₁⟩
-  have hMem := lookupLensVal?_mem hLookVal
-  rcases hInv.entries_valid rp oldAgg hMem with
+  rcases hInv.entries_valid rp oldAgg (lookupLensVal?_mem hLookVal) with
     ⟨hOff, hAbove, hCaller, hExcl⟩
-  rcases hExcl.lookup_active with
-    ⟨entry, hLookB, hT, hP, hPerm, hRO, hRL⟩
-  have hEnv₁None : get? env' entry.targetLocal = .none := by
-    rw [hT]
-    exact get?_eq_none_of_le (by rw [hLen₁]; exact hAbove)
-  have hWriteLocalUb :
-      writePlaceValue
-        env'
-        s.memory.borrows
-        { local_ := ptrLoc, projection := [.deref, .field fieldIdx fieldTy] }
-        fieldVal
-        localDecls
-        layouts = .ub := by
-    unfold writePlaceValue
-    simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-      _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-    cases localDecls with
-    | nil =>
-      simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hP]
-      rw [hEnv₁None]
-    | cons _ _ =>
-      simp only [hGetPtr, ProvenancePtr.tag, hLookB, hPerm]
-      unfold writeStackThinPtrTypedDeref activeFrameTargetLocals?
-      dsimp only
-      rw [hEnv₁None]
-      split <;> rfl
-  have hEvalPlaceWriteUb :
-      evalPlaceWrite
-        env'
-        s.memory.borrows
-        { local_ := ptrLoc, projection := [.deref, .field fieldIdx fieldTy] }
-        fieldVal
-        s.memory.activeProtectors
-        localDecls
-        layouts = .ub := by
-    unfold evalPlaceWrite
-    cases s.memory.activeProtectors with
-    | nil => exact hWriteLocalUb
-    | cons pHead pTail =>
-      dsimp only
-      rw [hWriteLocalUb]
-      split <;> rfl
-  have hLtCaller : rp.allocId < s.memory.callerLocals.length :=
-    (List.getElem?_eq_some_iff.mp hCaller).1
-  have hSetCaller :
-      set? s.memory.callerLocals rp.allocId (.init newAgg) =
-        .some (s.memory.callerLocals.set rp.allocId (.init newAgg)) := by
-    unfold set?
-    simp [hLtCaller]
-  have hWriteCallerOk :
-      writeCallerPlaceValue
-        env'
-        s.memory.callerLocals
-        s.memory.borrows
-        { local_ := ptrLoc, projection := [.deref, .field fieldIdx fieldTy] }
-        fieldVal =
-        .ok (s.memory.callerLocals.set rp.allocId (.init newAgg)) := by
-    unfold writeCallerPlaceValue
-    simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-      _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-    simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hEnv₁None, hP]
-    rw [hT, hCaller]
-    dsimp only
-    rw [hWriteProj]
-    dsimp only
-    rw [hSetCaller]
-  have hEvalCallerOk :
-      evalCallerPlaceWrite
-        env'
-        s.memory.callerLocals
-        s.memory.borrows
-        { local_ := ptrLoc, projection := [.deref, .field fieldIdx fieldTy] }
-        fieldVal
-        s.memory.activeProtectors =
-        .ok (s.memory.callerLocals.set rp.allocId (.init newAgg)) := by
-    unfold evalCallerPlaceWrite
-    cases s.memory.activeProtectors with
-    | nil => exact hWriteCallerOk
-    | cons pHead pTail =>
-      simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-        _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-      rw [hGetPtr]
-      dsimp only [ProvenancePtr.tag]
-      rw [hLookB]
-      cases hB : s.memory.borrows with
-      | nil =>
-        have hLookNil := hLookB
-        rw [hB] at hLookNil
-        nomatch hLookNil
-      | cons b₁ tl =>
-        cases tl with
-        | nil =>
-          have hLookSingle := hLookB
-          rw [hB] at hLookSingle
-          dsimp only
-          rw [hasProtectedWriteConflict_singleton_eq_false hLookSingle hPerm]
-          dsimp only
-          rw [← hB]
-          exact hWriteCallerOk
-        | cons b₂ rest =>
-          dsimp only
-          rw [resolveDerefWriteFullProj_nil_field hP]
-          have hNoConflict :
-              hasProtectedTreeWriteConflict
-                (b₁ :: b₂ :: rest)
-                (b₁ :: b₂ :: rest)
-                (pHead :: pTail)
-                entry.targetLocal
-                (.some rp.tag)
-                [.field fieldIdx fieldTy]
-                entry.rangeOffset
-                entry.rangeLen
-                entry.targetFrameDepth = false := by
-            rw [hT, ← hB]
-            exact hasProtectedTreeWriteConflict_eq_false_of_tree
-              s.memory.borrows s.memory.borrows (pHead :: pTail) _ _ _
-              hExcl.ancestors_active_or_disabled
-          rw [hNoConflict]
-          dsimp only
-          rw [← hB]
-          exact hWriteCallerOk
-  have hInvalEq :
-      invalidateDerefWriteBorrows
-        env'
-        s.memory.borrows
-        { local_ := ptrLoc, projection := [.deref, .field fieldIdx fieldTy] }
-        [.field fieldIdx fieldTy]
-        s.memory.callerLocals = s.memory.borrows := by
-    unfold invalidateDerefWriteBorrows
-    simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-      _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-    cases hB : s.memory.borrows with
-    | nil => rfl
-    | cons b₁ tl =>
-      cases tl with
-      | nil =>
-        have hLookSingle := hLookB
-        rw [hB] at hLookSingle
-        rw [hGetPtr]
-        dsimp only [ProvenancePtr.tag]
-        rw [hLookSingle]
-        dsimp only
-        rw [resolveDerefWriteFullProj_nil_field hP]
-        dsimp only
-        have hExclSingle :
-            ∀ b ∈ [b₁],
-              b.targetLocal = rp.allocId →
-                (b.tag = rp.tag ∧ b.perm = .active) ∨
-                b.perm = .disabled := by
-          intro b hb _
-          rcases lookupBorrow_mem_and_tag hLookSingle with ⟨hMemE, hTagE⟩
-          have hbEq : b = b₁ := List.mem_singleton.mp hb
-          have heEq : entry = b₁ := List.mem_singleton.mp hMemE
-          subst hbEq
-          rw [← heEq]
-          exact Or.inl ⟨hTagE, hPerm⟩
-        rw [hT]
-        exact invalidateConflictingBorrowsAtProj_eq_self_of_exclusive
-          _ _ _ hExclSingle
-      | cons b₂ rest =>
-        have hLookMany := hLookB
-        rw [hB] at hLookMany
-        rw [hGetPtr]
-        dsimp only [ProvenancePtr.tag]
-        rw [hLookMany]
-        dsimp only
-        rw [resolveDerefWriteFullProj_nil_field hP, hT, ← hB]
-        exact invalidateTreeBorrowsAtProj_eq_self_of_tree
-          s.memory.borrows s.memory.borrows _ _ _
-          hExcl.ancestors_active_or_disabled
-  refine ⟨hLen₁, ?_⟩
-  have hZstFalse :
-      zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
-        { local_ := ptrLoc, projection := [.deref, .field fieldIdx fieldTy] } fieldVal
-        localDecls layouts = false := rfl
-  unfold evalStmt
-  dsimp only
-  rw [hEnv, hEvalRv]
-  dsimp only
-  rw [hInv.callStack_nil, hEvalPlaceWriteUb]
-  dsimp only
-  rw [hZstFalse]
-  dsimp only
-  cases hCL : s.memory.callerLocals with
-  | nil => rw [hCL] at hCaller; nomatch hCaller
-  | cons cHead cTail =>
-    dsimp only
-    rw [← hCL, hEvalCallerOk]
-    dsimp only
-    rw [derefWriteTreeUB_eq_false_of_no_ancestor_ub hGetPtr hLookB
-      (hExcl.no_ancestor_write_ub entry hLookB)]
-    dsimp only
-    rw [hInvalEq, ← hInv.callStack_nil]
+  exact ⟨hLen₁, evalStmt_deref_write_field_root_core hInv.callStack_nil (hEnv ▸ hEvalRv)
+    hGetPtr hWriteProj hOff (hLen₁ ▸ hAbove) hCaller hExcl⟩
 
 /--
 Explicit-memory soundness of `LiftDerefWrite`: under `SepLensStateInv`, the
@@ -3609,205 +3727,11 @@ theorem LiftDerefWrite.evalStmt_eq
   | mk hRv hGetPtr hLookVal =>
     rename_i _ ptrLoc rv rp oldVal newVal
     rcases hRv.evalRvalue_eq hInv with ⟨hEvalRv, hLen₁⟩
-    have hMem := lookupLensVal?_mem hLookVal
-    rcases hInv.entries_valid rp oldVal hMem with
+    rcases hInv.entries_valid rp oldVal (lookupLensVal?_mem hLookVal) with
       ⟨hOff, hAbove, hCaller, hExcl⟩
-    rcases hExcl.lookup_active with
-      ⟨entry, hLookB, hT, hP, hPerm, hRO, hRL⟩
-    have hEnv₁None : get? env' entry.targetLocal = .none := by
-      rw [hT]
-      exact get?_eq_none_of_le (by rw [hLen₁]; exact hAbove)
-    have hWriteLocalUb :
-        writePlaceValue
-          env'
-          s.memory.borrows
-          { local_ := ptrLoc, projection := [.deref] }
-          newVal
-          localDecls
-          layouts = .ub := by
-      unfold writePlaceValue
-      simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue, _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-      cases localDecls with
-      | nil =>
-        simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hP]
-        rw [hEnv₁None]
-      | cons _ _ =>
-        simp only [hGetPtr, ProvenancePtr.tag, hLookB, hPerm]
-        unfold writeStackThinPtrTypedDeref activeFrameTargetLocals?
-        dsimp only
-        rw [hEnv₁None]
-        split
-        · rfl
-        · cases newVal <;> rfl
-    have hEvalPlaceWriteUb :
-        evalPlaceWrite
-          env'
-          s.memory.borrows
-          { local_ := ptrLoc, projection := [.deref] }
-          newVal
-          s.memory.activeProtectors
-          localDecls
-          layouts = .ub := by
-      unfold evalPlaceWrite
-      cases s.memory.activeProtectors with
-      | nil => exact hWriteLocalUb
-      | cons pHead pTail =>
-        dsimp only
-        rw [hWriteLocalUb]
-        split <;> rfl
-    have hLtCaller : rp.allocId < s.memory.callerLocals.length :=
-      (List.getElem?_eq_some_iff.mp hCaller).1
-    have hSetCaller :
-        set? s.memory.callerLocals rp.allocId (.init newVal) =
-          .some (s.memory.callerLocals.set rp.allocId (.init newVal)) := by
-      unfold set?
-      simp [hLtCaller]
-    have hWriteCallerOk :
-        writeCallerPlaceValue
-          env'
-          s.memory.callerLocals
-          s.memory.borrows
-          { local_ := ptrLoc, projection := [.deref] }
-          newVal =
-          .ok (s.memory.callerLocals.set rp.allocId (.init newVal)) := by
-      unfold writeCallerPlaceValue
-      simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue, _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-      simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hEnv₁None, hP]
-      rw [hT, hCaller, hSetCaller]
-    have hEvalCallerOk :
-        evalCallerPlaceWrite
-          env'
-          s.memory.callerLocals
-          s.memory.borrows
-          { local_ := ptrLoc, projection := [.deref] }
-          newVal
-          s.memory.activeProtectors =
-          .ok (s.memory.callerLocals.set rp.allocId (.init newVal)) := by
-      unfold evalCallerPlaceWrite
-      cases s.memory.activeProtectors with
-      | nil => exact hWriteCallerOk
-      | cons pHead pTail =>
-        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue, _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-        rw [hGetPtr]
-        dsimp only [ProvenancePtr.tag]
-        rw [hLookB]
-        cases hB : s.memory.borrows with
-        | nil =>
-          have hLookNil := hLookB
-          rw [hB] at hLookNil
-          nomatch hLookNil
-        | cons b₁ tl =>
-          cases tl with
-          | nil =>
-            have hLookSingle := hLookB
-            rw [hB] at hLookSingle
-            dsimp only
-            rw [hasProtectedWriteConflict_singleton_eq_false hLookSingle hPerm]
-            dsimp only
-            rw [← hB]
-            exact hWriteCallerOk
-          | cons b₂ rest =>
-            dsimp only
-            rw [resolveDerefWriteFullProj_nil_nil hP]
-            have hNoConflict :
-                hasProtectedTreeWriteConflict
-                  (b₁ :: b₂ :: rest)
-                  (b₁ :: b₂ :: rest)
-                  (pHead :: pTail)
-                  entry.targetLocal
-                  (.some rp.tag)
-                  []
-                  entry.rangeOffset
-                  entry.rangeLen
-                  entry.targetFrameDepth = false := by
-              rw [hT, ← hB]
-              exact hasProtectedTreeWriteConflict_eq_false_of_tree
-                s.memory.borrows s.memory.borrows (pHead :: pTail) _ _ _
-                hExcl.ancestors_active_or_disabled
-            rw [hNoConflict]
-            dsimp only
-            rw [← hB]
-            exact hWriteCallerOk
-    have hInvalEq :
-        invalidateDerefWriteBorrows
-          env'
-          s.memory.borrows
-          { local_ := ptrLoc, projection := [.deref] }
-          []
-          s.memory.callerLocals = s.memory.borrows := by
-      unfold invalidateDerefWriteBorrows
-      simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue, _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-      cases hB : s.memory.borrows with
-      | nil => rfl
-      | cons b₁ tl =>
-        cases tl with
-        | nil =>
-          have hLookSingle := hLookB
-          rw [hB] at hLookSingle
-          rw [hGetPtr]
-          dsimp only [ProvenancePtr.tag]
-          rw [hLookSingle]
-          dsimp only
-          rw [resolveDerefWriteFullProj_nil_nil hP, hRL]
-          dsimp only
-          -- With a single borrow-table entry, `lookupBorrow` forces that
-          -- entry to be `rp.tag`'s own active whole-allocation entry, so the
-          -- non-tree `invalidateConflictingBorrows` path is the identity.
-          have hExclSingle :
-              ∀ b ∈ [b₁],
-                b.targetLocal = rp.allocId →
-                  (b.tag = rp.tag ∧
-                    b.perm = .active ∧
-                    b.targetProjection = [] ∧
-                    b.rangeOffset = 0 ∧
-                    b.rangeLen = 0) ∨
-                  b.perm = .disabled := by
-            intro b hb _
-            rcases lookupBorrow_mem_and_tag hLookSingle with ⟨hMemE, hTagE⟩
-            have hbEq : b = b₁ := List.mem_singleton.mp hb
-            have heEq : entry = b₁ := List.mem_singleton.mp hMemE
-            subst hbEq
-            rw [← heEq]
-            exact Or.inl ⟨hTagE, hPerm, hP, hRO, hRL⟩
-          rw [hT]
-          exact invalidateConflictingBorrows_eq_self_of_exclusive hExclSingle
-        | cons b₂ rest =>
-          have hLookMany := hLookB
-          rw [hB] at hLookMany
-          rw [hGetPtr]
-          dsimp only [ProvenancePtr.tag]
-          rw [hLookMany]
-          dsimp only
-          rw [resolveDerefWriteFullProj_nil_nil hP, hT, ← hB]
-          exact invalidateTreeBorrowsAtProj_eq_self_of_tree
-            s.memory.borrows s.memory.borrows _ _ _
-            hExcl.ancestors_active_or_disabled
-    refine ⟨rp, oldVal, newVal, hLookVal, rfl, hLen₁, ?_⟩
-    have hZstFalse :
-        zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
-          { local_ := ptrLoc, projection := [.deref] } newVal localDecls layouts = false := by
-      unfold zeroSizedNonBorrowDerefWriteOk
-      simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-        _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr
-      simp [stripTransparentProjections, hGetPtr, ProvenancePtr.tag, hLookB]
-    unfold evalStmt
-    dsimp only
-    rw [hEnv, hEvalRv]
-    dsimp only
-    rw [hInv.callStack_nil, hEvalPlaceWriteUb]
-    dsimp only
-    rw [hZstFalse]
-    dsimp only
-    cases hCL : s.memory.callerLocals with
-    | nil => rw [hCL] at hCaller; nomatch hCaller
-    | cons cHead cTail =>
-      dsimp only
-      rw [← hCL, hEvalCallerOk]
-      dsimp only
-      rw [derefWriteTreeUB_eq_false_of_no_ancestor_ub hGetPtr hLookB
-        (hExcl.no_ancestor_write_ub entry hLookB)]
-      dsimp only
-      rw [hInvalEq, ← hInv.callStack_nil]
+    exact ⟨rp, oldVal, newVal, hLookVal, rfl, hLen₁,
+      evalStmt_deref_write_root_core hInv.callStack_nil (hEnv ▸ hEvalRv)
+        hGetPtr hOff (hLen₁ ▸ hAbove) hCaller hExcl⟩
   | field hRv hGetPtr hLookVal hWriteProj =>
     rcases LiftDerefWrite.evalStmt_field_eq
         hRv hGetPtr hLookVal hWriteProj hEnv hInv with
@@ -8705,164 +8629,12 @@ theorem LiftLensRvalue.evalRvalue_eq_subplace
     (h : LiftLensRvalue localDecls layouts env entries rv v env')
     (hInv : SepSubplaceLensStateInv subplaceOf env.length entries m) :
     evalRvalue env rv m localDecls layouts = .ok v env' m ∧
-    env'.length = env.length := by
-  cases h with
-  | use_pure hOp hVal =>
-    rcases hOp.evalOperand_eq m.borrows m.globals m.callerLocals with
-      ⟨hEval, hLen⟩
-    refine ⟨?_, hLen⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    simp only [hEval]
-    rw [hVal]
-    cases hOp <;> cases m.borrows <;> rfl
-  | use_deref hDeref hVal =>
-    rcases hDeref.evalOperand_and_freeze_eq_subplace hInv layouts localDecls with
-      ⟨hEval, hEnvEq, hFreeze⟩
-    subst hEnvEq
-    refine ⟨?_, rfl⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    simp only [hEval]
-    rw [hVal]
-    dsimp only
-    cases hDeref with
-    | copy_deref _ _ _ =>
-      cases hB : m.borrows with
-      | nil => rfl
-      | cons b₁ tl =>
-        cases tl with
-        | nil => rfl
-        | cons b₂ rest =>
-          rcases hFreeze _ [] (Or.inl rfl) with ⟨hNoUb, hFr⟩
-          rw [hB] at hNoUb hFr
-          dsimp only
-          rw [hNoUb]
-          dsimp only
-          rw [hFr, ← hB, ← hInv.callStack_nil]
-    | move_deref _ _ _ =>
-      cases hB : m.borrows with
-      | nil => rfl
-      | cons b₁ tl =>
-        cases tl with
-        | nil => rfl
-        | cons b₂ rest =>
-          rcases hFreeze _ [] (Or.inr rfl) with ⟨hNoUb, hFr⟩
-          rw [hB] at hNoUb hFr
-          dsimp only
-          rw [hNoUb]
-          dsimp only
-          rw [hFr, ← hB, ← hInv.callStack_nil]
-  | use_deref_field hField hVal =>
-    rcases hField.evalOperand_and_freeze_eq_subplace hInv layouts localDecls with
-      ⟨hEval, hEnvEq, hFreeze⟩
-    subst hEnvEq
-    refine ⟨?_, rfl⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    simp only [hEval]
-    rw [hVal]
-    dsimp only
-    cases hField with
-    | copy_deref_field _ _ _ =>
-      cases hB : m.borrows with
-      | nil => rfl
-      | cons b₁ tl =>
-        cases tl with
-        | nil => rfl
-        | cons b₂ rest =>
-          rcases hFreeze _ _ (Or.inl rfl) with ⟨hNoUb, hFr⟩
-          rw [hB] at hNoUb hFr
-          dsimp only
-          rw [hNoUb]
-          dsimp only
-          rw [hFr, ← hB, ← hInv.callStack_nil]
-    | move_deref_field _ _ _ =>
-      cases hB : m.borrows with
-      | nil => rfl
-      | cons b₁ tl =>
-        cases tl with
-        | nil => rfl
-        | cons b₂ rest =>
-          rcases hFreeze _ _ (Or.inr rfl) with ⟨hNoUb, hFr⟩
-          rw [hB] at hNoUb hFr
-          dsimp only
-          rw [hNoUb]
-          dsimp only
-          rw [hFr, ← hB, ← hInv.callStack_nil]
-  | copyForDeref_deref hGetPtr hLookVal hInit =>
-    have hDeref :
-        LiftDerefRead env entries
-          (.copy { local_ := _, projection := [.deref] }) v env :=
-      .copy_deref hGetPtr hLookVal hInit
-    rcases hDeref.evalOperand_and_freeze_eq_subplace hInv layouts localDecls with
-      ⟨hEval, _, hFreeze⟩
-    refine ⟨?_, rfl⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    simp only [hEval]
-    cases hB : m.borrows with
-    | nil => rfl
-    | cons b₁ tl =>
-      cases tl with
-      | nil => rfl
-      | cons b₂ rest =>
-        rcases hFreeze _ [] (Or.inl rfl) with ⟨hNoUb, hFr⟩
-        rw [hB] at hNoUb hFr
-        dsimp only
-        rw [hNoUb]
-        dsimp only
-        rw [hFr, ← hB, ← hInv.callStack_nil]
-  | binaryOp hLhs hRhs hEvalOp =>
-    rcases hLhs.evalOperand_eq_subplace hInv with ⟨hEval₁, hLen₁⟩
-    rcases hRhs.evalOperand_eq_subplace (by rw [hLen₁]; exact hInv)
-      with ⟨hEval₂, hLen₂⟩
-    refine ⟨?_, hLen₂.trans hLen₁⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval₁]
-    dsimp only
-    rw [hEval₂]
-    dsimp only
-    split
-    · have hBad := hEvalOp m
-      unfold evalScalarBinOp at hBad
-      repeat' split at hBad
-      all_goals contradiction
-    · exact hEvalOp m
-  | unaryOp_not hOp hNot =>
-    rcases hOp.evalOperand_eq_subplace hInv with ⟨hEval, hLen⟩
-    refine ⟨?_, hLen⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval]
-    exact hNot m
-  | unaryOp_neg hOp hSz =>
-    rcases hOp.evalOperand_eq_subplace hInv with ⟨hEval, hLen⟩
-    refine ⟨?_, hLen⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval]
-    dsimp only
-    rw [hSz]
-  | cast_intToInt hOp hSz hTarget =>
-    rcases hOp.evalOperand_eq_subplace hInv with ⟨hEval, hLen⟩
-    refine ⟨?_, hLen⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval]
-    dsimp only
-    rw [hSz, hTarget]
-    rfl
-  | tuple_nil => exact ⟨rfl, rfl⟩
-  | aggregate_tuple hOps =>
-    rcases hOps.evalOperands_eq_subplace hInv with ⟨hEval, hLen⟩
-    refine ⟨?_, hLen⟩
-    unfold evalRvalue; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval]
-  | aggregate_adt hOps =>
-    rcases hOps.evalOperands_eq_subplace hInv with ⟨hEval, hLen⟩
-    refine ⟨?_, hLen⟩
-    unfold evalRvalue evalAggregateAdt; rw [hInv.callStack_nil]
-    dsimp only
-    rw [hEval]
+    env'.length = env.length :=
+  h.evalRvalue_eq_core hInv.callStack_nil
+    (fun hLen hd => hd.evalOperand_and_freeze_eq_subplace (hLen ▸ hInv) layouts localDecls)
+    (fun hLen hf => hf.evalOperand_and_freeze_eq_subplace (hLen ▸ hInv) layouts localDecls)
+    (fun hLen ho => ho.evalOperand_eq_subplace (hLen ▸ hInv))
+    (fun hLen hos => hos.evalOperands_eq_subplace (hLen ▸ hInv))
 
 theorem LiftDerefWrite.evalStmt_eq_subplace
     {subplaceOf : RawPtrVal → BorrowSubplace}
@@ -8893,172 +8665,10 @@ theorem LiftDerefWrite.evalStmt_eq_subplace
     | root =>
       rw [hSub] at hRest
       rcases hRest with ⟨hCaller, hExcl⟩
-      have hSingle : SepLensStateInv env'.length [(rp, oldVal)] s.memory := {
-        callStack_nil := hInv.callStack_nil
-        activeCallee_none := hInv.activeCallee_none
-        borrows_above_frame := by
-          rw [hLen₁]; exact hInv.borrows_above_frame
-        entries_valid := fun k w hK => by
-          rcases List.mem_singleton.mp hK with ⟨rfl, rfl⟩
-          exact ⟨hOff, hLen₁ ▸ hAbove, hCaller, hExcl⟩
-        pairwise_disjoint := by simp
-      }
-      -- Reuse root write logic directly via the evaluated rvalue.
-      rcases hExcl.lookup_active with
-        ⟨entry, hLookB, hT, hP, hPerm, hRO, hRL⟩
-      have hEnv₁None : get? env' entry.targetLocal = .none := by
-        rw [hT]; exact get?_eq_none_of_le (by rw [hLen₁]; exact hAbove)
-      have hWriteLocalUb :
-          writePlaceValue env' s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref] } newVal
-            localDecls layouts = .ub := by
-        unfold writePlaceValue
-        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-          _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-        cases localDecls with
-        | nil =>
-          simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hP]
-          rw [hEnv₁None]
-        | cons _ _ =>
-          simp only [hGetPtr, ProvenancePtr.tag, hLookB, hPerm]
-          unfold writeStackThinPtrTypedDeref activeFrameTargetLocals?
-          dsimp only
-          rw [hEnv₁None]
-          split
-          · rfl
-          · cases newVal <;> rfl
-      have hEvalPlaceWriteUb :
-          evalPlaceWrite env' s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref] } newVal
-            s.memory.activeProtectors localDecls layouts = .ub := by
-        unfold evalPlaceWrite
-        cases s.memory.activeProtectors with
-        | nil => exact hWriteLocalUb
-        | cons pHead pTail =>
-          dsimp only; rw [hWriteLocalUb]; split <;> rfl
-      have hLtCaller : rp.allocId < s.memory.callerLocals.length :=
-        (List.getElem?_eq_some_iff.mp hCaller).1
-      have hSetCaller :
-          set? s.memory.callerLocals rp.allocId (.init newVal) =
-            .some (s.memory.callerLocals.set rp.allocId (.init newVal)) := by
-        unfold set?; simp [hLtCaller]
-      have hWriteCallerOk :
-          writeCallerPlaceValue env' s.memory.callerLocals s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref] } newVal =
-            .ok (s.memory.callerLocals.set rp.allocId (.init newVal)) := by
-        unfold writeCallerPlaceValue
-        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-          _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-        simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hEnv₁None, hP]
-        rw [hT, hCaller, hSetCaller]
-      have hEvalCallerOk :
-          evalCallerPlaceWrite env' s.memory.callerLocals s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref] } newVal
-            s.memory.activeProtectors =
-            .ok (s.memory.callerLocals.set rp.allocId (.init newVal)) := by
-        unfold evalCallerPlaceWrite
-        cases s.memory.activeProtectors with
-        | nil => exact hWriteCallerOk
-        | cons pHead pTail =>
-          simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-            _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-          rw [hGetPtr]
-          dsimp only [ProvenancePtr.tag]
-          rw [hLookB]
-          cases hB : s.memory.borrows with
-          | nil =>
-            have hLookNil := hLookB; rw [hB] at hLookNil; nomatch hLookNil
-          | cons b₁ tl =>
-            cases tl with
-            | nil =>
-              have hLookSingle := hLookB; rw [hB] at hLookSingle
-              dsimp only
-              rw [hasProtectedWriteConflict_singleton_eq_false hLookSingle hPerm]
-              dsimp only; rw [← hB]; exact hWriteCallerOk
-            | cons b₂ rest =>
-              dsimp only; rw [resolveDerefWriteFullProj_nil_nil hP]
-              have hNoConflict :
-                  hasProtectedTreeWriteConflict
-                    (b₁ :: b₂ :: rest) (b₁ :: b₂ :: rest) (pHead :: pTail)
-                    entry.targetLocal (.some rp.tag) []
-                    entry.rangeOffset entry.rangeLen
-                    entry.targetFrameDepth = false := by
-                rw [hT, ← hB]
-                exact hasProtectedTreeWriteConflict_eq_false_of_tree
-                  s.memory.borrows s.memory.borrows (pHead :: pTail) _ _ _
-                  hExcl.ancestors_active_or_disabled
-              rw [hNoConflict]; dsimp only; rw [← hB]
-              exact hWriteCallerOk
-      have hInvalEq :
-          invalidateDerefWriteBorrows env' s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref] } []
-            s.memory.callerLocals =
-            s.memory.borrows := by
-        unfold invalidateDerefWriteBorrows
-        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-          _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-        cases hB : s.memory.borrows with
-        | nil => rfl
-        | cons b₁ tl =>
-          cases tl with
-          | nil =>
-            have hLookSingle := hLookB
-            rw [hB] at hLookSingle
-            rw [hGetPtr]
-            dsimp only [ProvenancePtr.tag]
-            rw [hLookSingle]
-            dsimp only
-            rw [resolveDerefWriteFullProj_nil_nil hP, hRL]
-            dsimp only
-            have hExclSingle :
-                ∀ b ∈ [b₁], b.targetLocal = rp.allocId →
-                  (b.tag = rp.tag ∧ b.perm = .active ∧
-                    b.targetProjection = [] ∧ b.rangeOffset = 0 ∧
-                    b.rangeLen = 0) ∨ b.perm = .disabled := by
-              intro b hb _
-              rcases lookupBorrow_mem_and_tag hLookSingle with ⟨hMemE, hTagE⟩
-              rcases List.mem_singleton.mp hb with rfl
-              rw [← List.mem_singleton.mp hMemE]
-              exact Or.inl ⟨hTagE, hPerm, hP, hRO, hRL⟩
-            rw [hT]
-            exact invalidateConflictingBorrows_eq_self_of_exclusive hExclSingle
-          | cons b₂ rest =>
-            have hLookMany := hLookB
-            rw [hB] at hLookMany
-            rw [hGetPtr]
-            dsimp only [ProvenancePtr.tag]
-            rw [hLookMany]
-            dsimp only
-            rw [resolveDerefWriteFullProj_nil_nil hP, hT, ← hB]
-            exact invalidateTreeBorrowsAtProj_eq_self_of_tree
-              s.memory.borrows s.memory.borrows _ _ _
-              hExcl.ancestors_active_or_disabled
       refine ⟨rp, oldVal, newVal, hLookVal, rfl, hLen₁, ?_⟩
-      have hZstFalse :
-          zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
-            { local_ := ptrLoc, projection := [.deref] } newVal localDecls layouts = false := by
-        unfold zeroSizedNonBorrowDerefWriteOk
-        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-          _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr
-        simp [stripTransparentProjections, hGetPtr, ProvenancePtr.tag, hLookB]
-      unfold evalStmt
-      dsimp only
-      rw [hEnv, hEvalRv]
-      dsimp only
-      rw [hInv.callStack_nil, hEvalPlaceWriteUb]
-      dsimp only
-      rw [hZstFalse]
-      dsimp only
-      cases hCL : s.memory.callerLocals with
-      | nil => rw [hCL] at hCaller; nomatch hCaller
-      | cons _ _ =>
-        dsimp only
-        rw [← hCL, hEvalCallerOk]
-        dsimp only
-        rw [derefWriteTreeUB_eq_false_of_no_ancestor_ub hGetPtr hLookB
-          (hExcl.no_ancestor_write_ub entry hLookB)]
-        dsimp only
-        rw [hInvalEq, hSub, ← hInv.callStack_nil]
+      rw [hSub]
+      exact evalStmt_deref_write_root_core hInv.callStack_nil (hEnv ▸ hEvalRv)
+        hGetPtr hOff (hLen₁ ▸ hAbove) hCaller hExcl
     | field outerIdx outerTy =>
       rw [hSub] at hRest
       rcases hRest with ⟨hField, hExcl⟩
@@ -9067,33 +8677,10 @@ theorem LiftDerefWrite.evalStmt_eq_subplace
         ⟨entry, hLookB, hT, hP, hPerm, hRO, hRL⟩
       have hEnv₁None : get? env' entry.targetLocal = .none := by
         rw [hT]; exact get?_eq_none_of_le (by rw [hLen₁]; exact hAbove)
-      have hWriteLocalUb :
-          writePlaceValue env' s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref] } newVal
-            localDecls layouts = .ub := by
-        unfold writePlaceValue
-        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-          _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-        cases localDecls with
-        | nil =>
-          simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hP, hOff, hEnv₁None]
-        | cons _ _ =>
-          simp only [hGetPtr, ProvenancePtr.tag, hLookB, hPerm]
-          unfold writeStackThinPtrTypedDeref activeFrameTargetLocals?
-          dsimp only
-          rw [hEnv₁None]
-          split
-          · rfl
-          · cases newVal <;> rfl
-      have hEvalPlaceWriteUb :
-          evalPlaceWrite env' s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref] } newVal
-            s.memory.activeProtectors localDecls layouts = .ub := by
-        unfold evalPlaceWrite
-        cases s.memory.activeProtectors with
-        | nil => exact hWriteLocalUb
-        | cons pHead pTail =>
-          dsimp only; rw [hWriteLocalUb]; split <;> rfl
+      have hEvalPlaceWriteUb :=
+        evalPlaceWrite_deref_ub_of_target_none (localDecls := localDecls) (layouts := layouts)
+          (activeProtectors := s.memory.activeProtectors) (val := newVal)
+          hGetPtr hLookB hPerm hOff hEnv₁None (Or.inr ⟨outerIdx, outerTy, hP⟩) (Or.inl rfl)
       have hLtCaller : rp.allocId < s.memory.callerLocals.length :=
         (List.getElem?_eq_some_iff.mp hCaller).1
       have hLtField : outerIdx < elems.length :=
@@ -9217,7 +8804,6 @@ theorem LiftDerefWrite.evalStmt_eq_subplace
             exact invalidateTreeBorrowsAtProj_eq_self_of_treeField
               s.memory.borrows s.memory.borrows
               hExcl.ancestors_disjoint_or_disabled
-      refine ⟨rp, oldVal, newVal, hLookVal, rfl, hLen₁, ?_⟩
       have hZstFalse :
           zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
             { local_ := ptrLoc, projection := [.deref] } newVal localDecls layouts = false := by
@@ -9225,24 +8811,12 @@ theorem LiftDerefWrite.evalStmt_eq_subplace
         simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
           _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr
         simp [stripTransparentProjections, hGetPtr, ProvenancePtr.tag, hLookB]
-      unfold evalStmt
-      dsimp only
-      rw [hEnv, hEvalRv]
-      dsimp only
-      rw [hInv.callStack_nil, hEvalPlaceWriteUb]
-      dsimp only
-      rw [hZstFalse]
-      dsimp only
-      cases hCL : s.memory.callerLocals with
-      | nil => rw [hCL] at hCaller; nomatch hCaller
-      | cons _ _ =>
-        dsimp only
-        rw [← hCL, hEvalCallerOk]
-        dsimp only
-        rw [derefWriteTreeUB_eq_false_of_no_ancestor_ub hGetPtr hLookB
-          (hExcl.no_ancestor_write_ub entry hLookB)]
-        dsimp only
-        rw [hInvalEq, hSub, ← hInv.callStack_nil]
+      refine ⟨rp, oldVal, newVal, hLookVal, rfl, hLen₁, ?_⟩
+      rw [hSub]
+      exact evalStmt_assign_deref_caller_step hInv.callStack_nil (hEnv ▸ hEvalRv) hEvalPlaceWriteUb
+        hZstFalse (fun hCL => by rw [hCL] at hCaller; cases hCaller) hEvalCallerOk
+        (derefWriteTreeUB_eq_false_of_no_ancestor_ub hGetPtr hLookB
+          (hExcl.no_ancestor_write_ub entry hLookB)) hInvalEq
   | field hRv hGetPtr hLookVal hWriteProj =>
     rename_i _ ptrLoc subIdx subTy rv rp oldAgg fieldVal newAgg
     rcases hRv.evalRvalue_eq_subplace hInv with ⟨hEvalRv, hLen₁⟩
@@ -9254,152 +8828,10 @@ theorem LiftDerefWrite.evalStmt_eq_subplace
     | root =>
       rw [hSub] at hRest
       rcases hRest with ⟨hCaller, hExcl⟩
-      rcases hExcl.lookup_active with
-        ⟨entry, hLookB, hT, hP, hPerm, _, _⟩
-      have hEnv₁None : get? env' entry.targetLocal = .none := by
-        rw [hT]; exact get?_eq_none_of_le (by rw [hLen₁]; exact hAbove)
-      have hWriteLocalUb :
-          writePlaceValue env' s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref, .field subIdx subTy] }
-            fieldVal localDecls layouts = .ub := by
-        unfold writePlaceValue
-        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-          _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-        cases localDecls with
-        | nil =>
-          simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hP]
-          rw [hEnv₁None]
-        | cons _ _ =>
-          simp only [hGetPtr, ProvenancePtr.tag, hLookB, hPerm]
-          unfold writeStackThinPtrTypedDeref activeFrameTargetLocals?
-          dsimp only
-          rw [hEnv₁None]
-          split <;> rfl
-      have hEvalPlaceWriteUb :
-          evalPlaceWrite env' s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref, .field subIdx subTy] }
-            fieldVal s.memory.activeProtectors localDecls layouts = .ub := by
-        unfold evalPlaceWrite
-        cases s.memory.activeProtectors with
-        | nil => exact hWriteLocalUb
-        | cons _ _ => dsimp only; rw [hWriteLocalUb]; split <;> rfl
-      have hLtCaller : rp.allocId < s.memory.callerLocals.length :=
-        (List.getElem?_eq_some_iff.mp hCaller).1
-      have hSetCaller :
-          set? s.memory.callerLocals rp.allocId (.init newAgg) =
-            .some (s.memory.callerLocals.set rp.allocId (.init newAgg)) := by
-        unfold set?; simp [hLtCaller]
-      have hWriteCallerOk :
-          writeCallerPlaceValue env' s.memory.callerLocals s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref, .field subIdx subTy] }
-            fieldVal =
-            .ok (s.memory.callerLocals.set rp.allocId (.init newAgg)) := by
-        unfold writeCallerPlaceValue
-        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-          _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-        simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hEnv₁None, hP]
-        rw [hT, hCaller]; dsimp only; rw [hWriteProj]; dsimp only
-        rw [hSetCaller]
-      have hEvalCallerOk :
-          evalCallerPlaceWrite env' s.memory.callerLocals s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref, .field subIdx subTy] }
-            fieldVal s.memory.activeProtectors =
-            .ok (s.memory.callerLocals.set rp.allocId (.init newAgg)) := by
-        unfold evalCallerPlaceWrite
-        cases s.memory.activeProtectors with
-        | nil => exact hWriteCallerOk
-        | cons pHead pTail =>
-          simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-            _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-          rw [hGetPtr]
-          dsimp only [ProvenancePtr.tag]
-          rw [hLookB]
-          cases hB : s.memory.borrows with
-          | nil =>
-            have hLookNil := hLookB; rw [hB] at hLookNil; nomatch hLookNil
-          | cons b₁ tl =>
-            cases tl with
-            | nil =>
-              have hLookSingle := hLookB; rw [hB] at hLookSingle
-              dsimp only
-              rw [hasProtectedWriteConflict_singleton_eq_false hLookSingle hPerm]
-              dsimp only; rw [← hB]; exact hWriteCallerOk
-            | cons b₂ rest =>
-              dsimp only; rw [resolveDerefWriteFullProj_nil_field hP]
-              have hNoConflict :
-                  hasProtectedTreeWriteConflict
-                    (b₁ :: b₂ :: rest) (b₁ :: b₂ :: rest) (pHead :: pTail)
-                    entry.targetLocal (.some rp.tag)
-                    [.field subIdx subTy]
-                    entry.rangeOffset entry.rangeLen
-                    entry.targetFrameDepth = false := by
-                rw [hT, ← hB]
-                exact hasProtectedTreeWriteConflict_eq_false_of_tree
-                  s.memory.borrows s.memory.borrows (pHead :: pTail) _ _ _
-                  hExcl.ancestors_active_or_disabled
-              rw [hNoConflict]; dsimp only; rw [← hB]
-              exact hWriteCallerOk
-      have hInvalEq :
-          invalidateDerefWriteBorrows env' s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref, .field subIdx subTy] }
-            [.field subIdx subTy]
-            s.memory.callerLocals = s.memory.borrows := by
-        unfold invalidateDerefWriteBorrows
-        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-          _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-        cases hB : s.memory.borrows with
-        | nil => rfl
-        | cons b₁ tl =>
-          cases tl with
-          | nil =>
-            have hLookSingle := hLookB
-            rw [hB] at hLookSingle
-            rw [hGetPtr]
-            dsimp only [ProvenancePtr.tag]
-            rw [hLookSingle]
-            dsimp only
-            rw [resolveDerefWriteFullProj_nil_field hP]
-            dsimp only
-            have hExclSingle :
-                ∀ b ∈ [b₁], b.targetLocal = rp.allocId →
-                  (b.tag = rp.tag ∧ b.perm = .active) ∨ b.perm = .disabled := by
-              intro b hb _
-              rcases lookupBorrow_mem_and_tag hLookSingle with ⟨hMemE, hTagE⟩
-              rcases List.mem_singleton.mp hb with rfl
-              rw [← List.mem_singleton.mp hMemE]
-              exact Or.inl ⟨hTagE, hPerm⟩
-            rw [hT]
-            exact invalidateConflictingBorrowsAtProj_eq_self_of_exclusive
-              _ _ _ hExclSingle
-          | cons b₂ rest =>
-            have hLookMany := hLookB
-            rw [hB] at hLookMany
-            rw [hGetPtr]
-            dsimp only [ProvenancePtr.tag]
-            rw [hLookMany]
-            dsimp only
-            rw [resolveDerefWriteFullProj_nil_field hP, hT, ← hB]
-            exact invalidateTreeBorrowsAtProj_eq_self_of_tree
-              s.memory.borrows s.memory.borrows _ _ _
-              hExcl.ancestors_active_or_disabled
       refine ⟨rp, oldAgg, newAgg, hLookVal, rfl, hLen₁, ?_⟩
-      have hZstFalse :
-          zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
-            { local_ := ptrLoc, projection := [.deref, .field subIdx subTy] } fieldVal
-            localDecls layouts = false := rfl
-      unfold evalStmt
-      dsimp only; rw [hEnv, hEvalRv]; dsimp only; rw [hInv.callStack_nil, hEvalPlaceWriteUb]
-      dsimp only; rw [hZstFalse]; dsimp only
-      cases hCL : s.memory.callerLocals with
-      | nil => rw [hCL] at hCaller; nomatch hCaller
-      | cons _ _ =>
-        dsimp only
-        rw [← hCL, hEvalCallerOk]
-        dsimp only
-        rw [derefWriteTreeUB_eq_false_of_no_ancestor_ub hGetPtr hLookB
-          (hExcl.no_ancestor_write_ub entry hLookB)]
-        dsimp only
-        rw [hInvalEq, hSub, ← hInv.callStack_nil]
+      rw [hSub]
+      exact evalStmt_deref_write_field_root_core hInv.callStack_nil (hEnv ▸ hEvalRv)
+        hGetPtr hWriteProj hOff (hLen₁ ▸ hAbove) hCaller hExcl
     | field outerIdx outerTy =>
       rw [hSub] at hRest
       rcases hRest with ⟨hField, hExcl⟩
@@ -9408,30 +8840,11 @@ theorem LiftDerefWrite.evalStmt_eq_subplace
         ⟨entry, hLookB, hT, hP, hPerm, hRO, hRL⟩
       have hEnv₁None : get? env' entry.targetLocal = .none := by
         rw [hT]; exact get?_eq_none_of_le (by rw [hLen₁]; exact hAbove)
-      have hWriteLocalUb :
-          writePlaceValue env' s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref, .field subIdx subTy] }
-            fieldVal localDecls layouts = .ub := by
-        unfold writePlaceValue
-        simp only [_root_.Anneal.UnsafeObligations.RawPtrVal.toMirValue,
-          _root_.Anneal.UnsafeObligations.RawPtrVal.toMirPtr] at hGetPtr ⊢
-        cases localDecls with
-        | nil =>
-          simp [hGetPtr, ProvenancePtr.tag, hLookB, hPerm, hP, hOff, hEnv₁None]
-        | cons _ _ =>
-          simp only [hGetPtr, ProvenancePtr.tag, hLookB, hPerm]
-          unfold writeStackThinPtrTypedDeref activeFrameTargetLocals?
-          dsimp only
-          rw [hEnv₁None]
-          split <;> rfl
-      have hEvalPlaceWriteUb :
-          evalPlaceWrite env' s.memory.borrows
-            { local_ := ptrLoc, projection := [.deref, .field subIdx subTy] }
-            fieldVal s.memory.activeProtectors localDecls layouts = .ub := by
-        unfold evalPlaceWrite
-        cases s.memory.activeProtectors with
-        | nil => exact hWriteLocalUb
-        | cons _ _ => dsimp only; rw [hWriteLocalUb]; split <;> rfl
+      have hEvalPlaceWriteUb :=
+        evalPlaceWrite_deref_ub_of_target_none (localDecls := localDecls) (layouts := layouts)
+          (activeProtectors := s.memory.activeProtectors) (val := fieldVal)
+          hGetPtr hLookB hPerm hOff hEnv₁None (Or.inr ⟨outerIdx, outerTy, hP⟩)
+          (Or.inr ⟨subIdx, subTy, rfl⟩)
       have hLtCaller : rp.allocId < s.memory.callerLocals.length :=
         (List.getElem?_eq_some_iff.mp hCaller).1
       have hLtField : outerIdx < elems.length :=
@@ -9559,23 +8972,11 @@ theorem LiftDerefWrite.evalStmt_eq_subplace
               s.memory.borrows s.memory.borrows [.field subIdx subTy]
               hExcl.ancestors_disjoint_or_disabled
       refine ⟨rp, oldAgg, newAgg, hLookVal, rfl, hLen₁, ?_⟩
-      have hZstFalse :
-          zeroSizedNonBorrowDerefWriteOk env' s.memory.borrows s.memory.globals
-            { local_ := ptrLoc, projection := [.deref, .field subIdx subTy] } fieldVal
-            localDecls layouts = false := rfl
-      unfold evalStmt
-      dsimp only; rw [hEnv, hEvalRv]; dsimp only; rw [hInv.callStack_nil, hEvalPlaceWriteUb]
-      dsimp only; rw [hZstFalse]; dsimp only
-      cases hCL : s.memory.callerLocals with
-      | nil => rw [hCL] at hCaller; nomatch hCaller
-      | cons _ _ =>
-        dsimp only
-        rw [← hCL, hEvalCallerOk]
-        dsimp only
-        rw [derefWriteTreeUB_eq_false_of_no_ancestor_ub hGetPtr hLookB
-          (hExcl.no_ancestor_write_ub entry hLookB)]
-        dsimp only
-        rw [hInvalEq, hSub, ← hInv.callStack_nil]
+      rw [hSub]
+      exact evalStmt_assign_deref_caller_step hInv.callStack_nil (hEnv ▸ hEvalRv) hEvalPlaceWriteUb
+        rfl (fun hCL => by rw [hCL] at hCaller; cases hCaller) hEvalCallerOk
+        (derefWriteTreeUB_eq_false_of_no_ancestor_ub hGetPtr hLookB
+          (hExcl.no_ancestor_write_ub entry hLookB)) hInvalEq
 
 /--
 Field-granular `I-10` write alias-erasure theorem: under
