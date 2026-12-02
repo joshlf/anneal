@@ -2437,6 +2437,19 @@ pub fn check_range_contains(r: &Range<usize>, idx: &usize) -> bool {
         cwd: &Path,
         args: &[String],
     ) -> ChildCapture {
+        run_capture_in_child_with_stdin(test_fn, fx, cwd, args, None)
+    }
+
+    fn run_capture_in_child_with_stdin(
+        test_fn: &str,
+        fx: &GuardFixture,
+        cwd: &Path,
+        args: &[String],
+        stdin_source: Option<&str>,
+    ) -> ChildCapture {
+        use std::io::Write;
+        use std::process::Stdio;
+
         let spec_path = fx.root.join("child.spec");
         let _ = fs::remove_file(format!("{}.outcome", spec_path.display()));
         let _ = fs::remove_file(format!("{}.started", spec_path.display()));
@@ -2446,15 +2459,28 @@ pub fn check_range_contains(r: &Range<usize>, idx: &usize) -> bool {
         )
         .expect("write child spec");
         let exe = std::env::current_exe().expect("test executable path");
-        let output = Command::new(exe)
-            .current_dir(cwd)
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(cwd)
             .arg("--exact")
             .arg(format!("{TEST_PATH}{test_fn}"))
             .arg("--nocapture")
             .arg("--test-threads=1")
             .env(CHILD_SPEC_ENV, &spec_path)
-            .output()
-            .expect("spawn child test process");
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_source.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        let mut child = cmd.spawn().expect("spawn child test process");
+        if let Some(source) = stdin_source {
+            let mut stdin = child.stdin.take().expect("take child stdin");
+            stdin
+                .write_all(source.as_bytes())
+                .expect("write child stdin");
+        }
+        let output = child
+            .wait_with_output()
+            .expect("wait for child test process");
         let outcome = fs::read_to_string(format!("{}.outcome", spec_path.display()))
             .ok()
             .map(|text| {
@@ -4961,5 +4987,625 @@ pub fn g<T>() -> fn() -> u32 {
             );
             assert_published(&fx, "symlink_dir", &outcome);
         }
+    }
+
+    #[test]
+    fn guard_resolves_unmonomorphized_trait_items_and_const_drops() {
+        let fx = GuardFixture::new("unmono_trait_and_drop");
+        let dep_src = r##"#![feature(const_trait_impl, const_destruct)]
+use core::any::TypeId;
+
+pub trait HasConst {
+    const BAD_VAL: u32;
+}
+impl<T> HasConst for Option<T> {
+    const BAD_VAL: u32 = if false {
+        let _ = TypeId::of::<u8>();
+        0
+    } else {
+        1
+    };
+}
+
+pub const trait Tr {
+    fn f() -> u32;
+}
+impl const Tr for u8 {
+    #[track_caller]
+    fn f() -> u32 {
+        1
+    }
+}
+impl<T> const Tr for Option<T> {
+    #[track_caller]
+    fn f() -> u32 {
+        1
+    }
+}
+
+pub const trait CleanTr {
+    fn ok() -> u32;
+}
+impl const CleanTr for u8 {
+    fn ok() -> u32 {
+        42
+    }
+}
+
+pub trait RtTr {
+    fn g() -> u32;
+}
+impl RtTr for u8 {
+    #[track_caller]
+    fn g() -> u32 {
+        1
+    }
+}
+
+pub struct DepDrop;
+impl const Drop for DepDrop {
+    #[track_caller]
+    fn drop(&mut self) {}
+}
+
+pub struct DepDropTid;
+impl const Drop for DepDropTid {
+    fn drop(&mut self) {
+        if false {
+            let _ = TypeId::of::<u8>();
+        }
+    }
+}
+
+pub struct CleanDrop;
+impl const Drop for CleanDrop {
+    fn drop(&mut self) {}
+}
+
+pub struct RuntimeTrackedDrop;
+impl Drop for RuntimeTrackedDrop {
+    #[track_caller]
+    fn drop(&mut self) {}
+}
+
+pub struct Wrapper(DepDrop);
+pub const fn make_wrapper() -> Wrapper {
+    Wrapper(DepDrop)
+}
+"##;
+        let dep = fx.build_dep("ctfe_dep", "rlib", dep_src, &[]);
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+
+        // Concrete `const trait` call in an unmonomorphized generic `const {}`.
+        let outcome = fx.capture(
+            "trait_call_concrete",
+            r##"#![feature(const_trait_impl)]
+pub fn g<U>() -> u32 {
+    const {
+        let _: Option<U> = None;
+        <u8 as ctfe_dep::Tr>::f()
+    }
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "trait_call_concrete",
+            &outcome,
+            &[(K::CtfeTrackCaller, "Tr>::f")],
+        );
+        assert_kinds(
+            "trait_call_concrete",
+            guard_report(&outcome),
+            &[K::CtfeTrackCaller],
+        );
+
+        // Blanket `const trait` call in an uncalled generic `const fn`.
+        let outcome = fx.capture(
+            "trait_call_blanket",
+            r##"#![feature(const_trait_impl)]
+pub const fn foo<U>() -> u32 {
+    if false {
+        return <Option<U> as ctfe_dep::Tr>::f();
+    }
+    0
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "trait_call_blanket",
+            &outcome,
+            &[(K::CtfeTrackCaller, "Tr>::f")],
+        );
+        assert_kinds(
+            "trait_call_blanket",
+            guard_report(&outcome),
+            &[K::CtfeTrackCaller],
+        );
+
+        // Blanket trait associated constant in an uncalled generic `const fn`.
+        let outcome = fx.capture(
+            "trait_const_blanket",
+            r##"pub const fn foo<U>() -> u32 {
+    if false {
+        let _ = <Option<U> as ctfe_dep::HasConst>::BAD_VAL;
+    }
+    0
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "trait_const_blanket",
+            &outcome,
+            &[(K::CtfeForbiddenIntrinsic, "type_id")],
+        );
+        assert_kinds(
+            "trait_const_blanket",
+            guard_report(&outcome),
+            &[K::CtfeForbiddenIntrinsic],
+        );
+
+        // Concrete trait method coerced to a function pointer inside an
+        // unmonomorphized generic `const {}`.
+        let outcome = fx.capture(
+            "trait_fn_ptr",
+            r##"pub fn g<U>() -> fn() -> u32 {
+    const {
+        let _: Option<U> = None;
+        <u8 as ctfe_dep::RtTr>::g as fn() -> u32
+    }
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "trait_fn_ptr",
+            &outcome,
+            &[
+                (K::CtfeFnPtrTrackCaller, "RtTr>::g"),
+                (K::CtfeTrackCaller, "RtTr>::g"),
+            ],
+        );
+        assert_kinds(
+            "trait_fn_ptr",
+            guard_report(&outcome),
+            &[K::CtfeTrackCaller, K::CtfeFnPtrTrackCaller],
+        );
+
+        // Direct `const Drop` (`#[track_caller]`) in unmonomorphized
+        // `const {}`.
+        let outcome = fx.capture(
+            "drop_tc",
+            r##"#![feature(const_trait_impl, const_destruct)]
+pub fn g<U>() {
+    const {
+        let _: Option<U> = None;
+        let _d = ctfe_dep::DepDrop;
+    }
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "drop_tc",
+            &outcome,
+            &[(K::CtfeTrackCaller, "DepDrop as")],
+        );
+        assert_kinds("drop_tc", guard_report(&outcome), &[K::CtfeTrackCaller]);
+
+        // Direct `const Drop` with untaken `TypeId::of` in unmonomorphized
+        // `const {}`.
+        let outcome = fx.capture(
+            "drop_tid",
+            r##"#![feature(const_trait_impl, const_destruct)]
+pub fn g<U>() {
+    const {
+        let _: Option<U> = None;
+        let _d = ctfe_dep::DepDropTid;
+    }
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "drop_tid",
+            &outcome,
+            &[(K::CtfeForbiddenIntrinsic, "type_id")],
+        );
+        assert_kinds(
+            "drop_tid",
+            guard_report(&outcome),
+            &[K::CtfeForbiddenIntrinsic],
+        );
+
+        // Wrapped `const Drop` delegated via `core::mem::drop` and via
+        // `core::ptr::drop_in_place`.
+        let outcome = fx.capture(
+            "drop_mem_drop",
+            r##"#![feature(const_trait_impl, const_destruct)]
+pub fn g<U>() {
+    const {
+        let _: Option<U> = None;
+        core::mem::drop(ctfe_dep::make_wrapper());
+    }
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "drop_mem_drop",
+            &outcome,
+            &[(K::CtfeTrackCaller, "DepDrop as")],
+        );
+
+        let outcome = fx.capture(
+            "drop_in_place",
+            r##"#![feature(const_trait_impl, const_drop_in_place)]
+pub const fn drop_ptr(p: *mut ctfe_dep::Wrapper) {
+    unsafe {
+        core::ptr::drop_in_place(p);
+    }
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "drop_in_place",
+            &outcome,
+            &[(K::CtfeTrackCaller, "DepDrop as")],
+        );
+
+        // Positive controls: a clean `const trait` + clean `const Drop`, and a
+        // `const fn` taking the size of a type with an ordinary (non-`const`)
+        // `#[track_caller]` `Drop`, must both publish cleanly.
+        let outcome = fx.capture(
+            "clean_controls",
+            r##"#![feature(const_trait_impl, const_destruct)]
+pub fn g<U>() -> u32 {
+    const {
+        let _: Option<U> = None;
+        let _d = ctfe_dep::CleanDrop;
+        <u8 as ctfe_dep::CleanTr>::ok()
+    }
+}
+pub const fn rt_drop_size() -> usize {
+    core::mem::size_of::<ctfe_dep::RuntimeTrackedDrop>()
+}
+"##,
+            &externs,
+        );
+        assert_published(&fx, "clean_controls", &outcome);
+    }
+
+    #[test]
+    fn guard_refuses_loaded_but_unexpanded_proc_macro_crates() {
+        let fx = GuardFixture::new("loaded_proc_macros");
+        let pm_with = fx.build_dep(
+            "pm_with",
+            "proc-macro",
+            r##"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn id(ts: TokenStream) -> TokenStream {
+    ts
+}
+"##,
+            &[],
+        );
+        let pm_empty = fx.build_dep("pm_empty", "proc-macro", "extern crate proc_macro;\n", &[]);
+
+        // Merely importing a proc macro (without expanding it) causes `rustc`
+        // to `dlopen` the shared library and must be refused.
+        let outcome = fx.capture(
+            "use_only",
+            "#[allow(unused_imports)] use pm_with::id;\npub const X: u32 = 1;\n",
+            &GuardFixture::extern_arg("pm_with", &pm_with),
+        );
+        assert_refused(
+            &fx,
+            "use_only",
+            &outcome,
+            &[(K::AmbientProcMacro, "pm_with")],
+        );
+        assert_kinds("use_only", guard_report(&outcome), &[K::AmbientProcMacro]);
+        assert_eq!(guard_report(&outcome).proc_macros, ["pm_with"]);
+
+        // An empty `proc-macro` crate loaded via `extern crate` also triggers
+        // `dlopen` and must be refused even though it exports zero macros.
+        let outcome = fx.capture(
+            "empty_extern",
+            "#[allow(unused_extern_crates)] extern crate pm_empty;\npub const X: u32 = 1;\n",
+            &GuardFixture::extern_arg("pm_empty", &pm_empty),
+        );
+        assert_refused(
+            &fx,
+            "empty_extern",
+            &outcome,
+            &[(K::AmbientProcMacro, "pm_empty")],
+        );
+        assert_kinds(
+            "empty_extern",
+            guard_report(&outcome),
+            &[K::AmbientProcMacro],
+        );
+
+        // Positive control: an unused `--extern pm_with=...` CLI flag that the
+        // crate never references is never loaded by `rustc` and stays clean.
+        let outcome = fx.capture(
+            "unused_extern_flag",
+            "pub const X: u32 = 1;\n",
+            &GuardFixture::extern_arg("pm_with", &pm_with),
+        );
+        assert_published(&fx, "unused_extern_flag", &outcome);
+    }
+
+    #[test]
+    fn guard_handles_argfiles_non_rs_roots_continuing_print_and_real_pipe_stdin() {
+        if run_child_capture_if_requested() {
+            return;
+        }
+
+        // Flag-table and filter invariants.
+        assert!(!should_run_capture_for_args(&strings(&[
+            "rustc",
+            "--crate-name",
+            "demo",
+            "--remap-path-scope",
+            "all",
+        ])));
+        assert!(!should_run_capture_for_args(&strings(&[
+            "rustc",
+            "-gV",
+            "src/lib.rs",
+        ])));
+        assert!(!should_run_capture_for_args(&strings(&[
+            "rustc",
+            "--print=cfg",
+            "src/lib.rs",
+        ])));
+        assert!(should_run_capture_for_args(&strings(&[
+            "rustc",
+            "--print=native-static-libs",
+            "src/lib.rs",
+        ])));
+        assert!(should_run_capture_for_args(&strings(&[
+            "rustc",
+            "--print",
+            "link-args",
+            "src/lib.rs",
+        ])));
+        assert!(should_run_capture_for_args(&strings(&[
+            "rustc",
+            "--crate-name",
+            "nonrs",
+            "--crate-type=lib",
+            "src/lib.txt",
+        ])));
+        assert_eq!(
+            derive_unit_id(
+                "demo",
+                &strings(&["rustc", "--codegen", "metadata=deadbeef"])
+            ),
+            "demo-deadbeef"
+        );
+        assert_eq!(
+            derive_unit_id("demo", &strings(&["rustc", "--codegen=metadata=cafebabe"])),
+            "demo-cafebabe"
+        );
+
+        // `@args.rsp` response file with `line!()` must be refused and remove
+        // any pre-existing stale manifest for that unit.
+        let fx = GuardFixture::new("argfile_and_cli_surface");
+        let out_dir = fx.root.join("out");
+        let bad_rs = fx.write("bad/lib.rs", "pub const L: u32 = line!();\n");
+        let stale_rsp = fx.manifest_path("rsp_bad");
+        fx.write("capture/rsp_bad/UnitCaptureManifest.json", "{\"stale\":1}");
+        let bad_rsp = fx.write(
+            "bad.rsp",
+            &format!(
+                "--crate-name\nrsp_bad\n--crate-type=lib\n--edition=2021\n--out-dir\n{}\n{}\n",
+                out_dir.display(),
+                bad_rs.display()
+            ),
+        );
+        let outcome = run_capture_with_config(
+            &strings(&[
+                "anneal-rustc-capture",
+                "rustc",
+                &format!("@{}", bad_rsp.display()),
+            ]),
+            Some(fx.capture_dir()),
+            None,
+            None,
+            CtfeGuardConfig::strict(),
+        );
+        assert_refused(
+            &fx,
+            "rsp_bad",
+            &outcome,
+            &[(K::AmbientSourceLocationMacro, "line")],
+        );
+        assert!(!stale_rsp.exists());
+
+        // Clean `@args.rsp` with `-C metadata=...` publishes under the derived
+        // unit ID.
+        let ok_rs = fx.write("ok/lib.rs", "pub const ONE: u32 = 1;\n");
+        let ok_rsp = fx.write(
+            "ok.rsp",
+            &format!(
+                "--crate-name\nrsp_ok\n--crate-type=lib\n-C\nmetadata=abc123\n--edition=2021\n\
+                 --out-dir\n{}\n{}\n",
+                out_dir.display(),
+                ok_rs.display()
+            ),
+        );
+        let outcome = run_capture_with_config(
+            &strings(&[
+                "anneal-rustc-capture",
+                "rustc",
+                &format!("@{}", ok_rsp.display()),
+            ]),
+            Some(fx.capture_dir()),
+            None,
+            None,
+            CtfeGuardConfig::strict(),
+        );
+        assert_published(&fx, "rsp_ok-abc123", &outcome);
+
+        // Single-level `@argfile` expansion: a literal `@nested.rs` line
+        // inside an argfile (starting with `@`) must be passed to `rustc` as
+        // a source path without re-expanding `@nested.rs` as a nested argfile,
+        // and must still run under the capture guard.
+        let at_dir = fx.root.join("at_dir");
+        fx.write("at_dir/@nested.rs", "pub const L: u32 = line!();\n");
+        let at_rsp = fx.write(
+            "at_dir/at.rsp",
+            &format!(
+                "--crate-name\nrsp_nested_at\n--crate-type=lib\n--edition=2021\n--out-dir\n{}\n\
+                 @nested.rs\n",
+                out_dir.display()
+            ),
+        );
+        let at_child = run_capture_in_child(
+            "guard_handles_argfiles_non_rs_roots_continuing_print_and_real_pipe_stdin",
+            &fx,
+            &at_dir,
+            &strings(&[
+                "anneal-rustc-capture",
+                "rustc",
+                &format!("@{}", at_rsp.display()),
+            ]),
+        );
+        assert!(at_child.started, "literal-@ argfile child did not start");
+        assert!(
+            at_child.status.success(),
+            "literal-@ argfile child harness failed: {:?}",
+            at_child.status
+        );
+        let (code, published, report_json) = at_child.outcome.expect("literal-@ argfile outcome");
+        assert_ne!(code, rustc_driver::EXIT_SUCCESS);
+        assert!(!published);
+        assert!(
+            report_json.contains("\"kind\": \"ambient_source_location_macro\""),
+            "expected AmbientSourceLocationMacro for literal @nested.rs:\n{report_json}"
+        );
+
+        // Missing `@argfile` fails closed with no manifest.
+        let outcome = run_capture_with_config(
+            &strings(&[
+                "anneal-rustc-capture",
+                "rustc",
+                &format!("@{}", fx.root.join("does_not_exist.rsp").display()),
+            ]),
+            Some(fx.capture_dir()),
+            None,
+            None,
+            CtfeGuardConfig::strict(),
+        );
+        assert_ne!(outcome.exit_code, rustc_driver::EXIT_SUCCESS);
+        assert!(!outcome.manifest_published);
+
+        // Non-`.rs` crate root with `line!()` is refused and removes any stale
+        // manifest; a clean non-`.rs` crate root publishes normally.
+        let bad_txt = fx.write("nonrs_bad/lib.txt", "pub const L: u32 = line!();\n");
+        let stale_txt = fx.manifest_path("nonrs_bad");
+        fx.write(
+            "capture/nonrs_bad/UnitCaptureManifest.json",
+            "{\"stale\":1}",
+        );
+        let args = fx.capture_args("nonrs_bad", &bad_txt.to_string_lossy(), &[]);
+        let outcome = run_capture_with_config(
+            &args,
+            Some(fx.capture_dir()),
+            None,
+            None,
+            CtfeGuardConfig::strict(),
+        );
+        assert_refused(
+            &fx,
+            "nonrs_bad",
+            &outcome,
+            &[(K::AmbientSourceLocationMacro, "line")],
+        );
+        assert!(!stale_txt.exists());
+
+        let ok_txt = fx.write("nonrs_ok/lib.txt", "pub const ONE: u32 = 1;\n");
+        let args = fx.capture_args("nonrs_ok", &ok_txt.to_string_lossy(), &[]);
+        let outcome = run_capture_with_config(
+            &args,
+            Some(fx.capture_dir()),
+            None,
+            None,
+            CtfeGuardConfig::strict(),
+        );
+        assert_published(&fx, "nonrs_ok", &outcome);
+
+        // `--print=native-static-libs` continues full compilation in `rustc`
+        // and must therefore still run under the guard.
+        let print_rs = fx.write("print_cont/lib.rs", "pub const L: u32 = line!();\n");
+        let stale_print = fx.manifest_path("print_cont");
+        fx.write(
+            "capture/print_cont/UnitCaptureManifest.json",
+            "{\"stale\":1}",
+        );
+        let args = fx.capture_args(
+            "print_cont",
+            &print_rs.to_string_lossy(),
+            &strings(&["--print=native-static-libs"]),
+        );
+        let outcome = run_capture_with_config(
+            &args,
+            Some(fx.capture_dir()),
+            None,
+            None,
+            CtfeGuardConfig::strict(),
+        );
+        assert_refused(
+            &fx,
+            "print_cont",
+            &outcome,
+            &[(K::AmbientSourceLocationMacro, "line")],
+        );
+        assert!(!stale_print.exists());
+
+        // Real piped CLI stdin (`-`) in a child process must be refused with
+        // `AmbientFsCrateRootUnresolvable` and remove any stale manifest.
+        let stale_stdin = fx.manifest_path("piped_stdin");
+        fx.write(
+            "capture/piped_stdin/UnitCaptureManifest.json",
+            "{\"stale\":1}",
+        );
+        let stdin_args = fx.capture_args("piped_stdin", "-", &[]);
+        let child = run_capture_in_child_with_stdin(
+            "guard_handles_argfiles_non_rs_roots_continuing_print_and_real_pipe_stdin",
+            &fx,
+            &fx.root,
+            &stdin_args,
+            Some("pub const ONE: u32 = 1;\n"),
+        );
+        assert!(child.started, "piped stdin child did not start");
+        assert!(
+            child.status.success(),
+            "piped stdin child test harness failed: {:?}",
+            child.status
+        );
+        let (code, published, report_json) = child.outcome.expect("piped stdin child outcome");
+        assert_ne!(code, rustc_driver::EXIT_SUCCESS);
+        assert!(!published);
+        assert!(!stale_stdin.exists());
+        assert!(
+            report_json.contains("\"kind\": \"ambient_fs_crate_root_unresolvable\""),
+            "expected AmbientFsCrateRootUnresolvable in piped stdin report:\n{report_json}"
+        );
     }
 }

@@ -35,11 +35,12 @@
 //! `CtfeAuditReport` after the compiler has returned.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rustc_data_structures::steal::Steal;
+use rustc_hir::LangItem;
 use rustc_hir::def::DefKind;
 use rustc_index::IndexVec;
 use rustc_metadata::creader::{CStore, LoadedMacro};
@@ -51,7 +52,7 @@ use rustc_middle::mir::interpret::{
 use rustc_middle::mir::visit::{MutatingUseContext, PlaceContext, Visitor as MirVisitor};
 use rustc_middle::mir::{self, ConstValue};
 use rustc_middle::ty::adjustment::PointerCoercion;
-use rustc_middle::ty::{self, TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_middle::util::Providers;
 use rustc_session::config::Input;
 use rustc_span::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE, LocalDefId};
@@ -67,6 +68,11 @@ use crate::ctfe_guard::{
 /// [`unsize_introduces_dynamic`] unwraps before it gives up and reports the
 /// coercion.
 const UNSIZE_DEPTH_LIMIT: usize = 64;
+
+/// Bound on the nesting of owned composite types that
+/// [`CtfePostAnalysisResolver::scan_const_drop_ty`] descends through when
+/// searching for `const Drop` destructors.
+const DROP_WALK_DEPTH_LIMIT: usize = 64;
 
 /// Deterministic key of one MIR body: a definition, or one of its promoted
 /// constants.
@@ -304,6 +310,10 @@ struct CtfeBodySummary {
     /// Whether the body belongs to the authenticated sysroot `core`
     /// ([`trusted_core_crate`]).
     in_trusted_core: bool,
+    /// Whether this body mentions trait associated items, `Drop` terminators,
+    /// or composite types whose concrete trait implementations or `const Drop`
+    /// destructors must be resolved after analysis outside any query hook.
+    needs_post_analysis_resolve: bool,
     /// The body's definition path, kept so that the verdict, which is
     /// computed after the compiler is gone, can say how a body was reached.
     path: String,
@@ -1061,26 +1071,44 @@ fn scan_walk<'tcx>(
     for arg in iter {
         if let Some(inner_ty) = arg.as_type() {
             match *inner_ty.kind() {
-                ty::Adt(adt, _) if is_panic_location_item(tcx, adt.did()) => {
-                    summary.violations.push(CtfeViolation::new(
-                        CtfeViolationKind::CtfePanicLocationType,
-                        def_path(tcx, adt.did()),
-                        format!(
-                            "compile-time body `{owner_path}` mentions the type \
-                             `core::panic::Location`; caller locations depend on build paths \
-                             and source layout",
-                        ),
-                    ));
+                ty::Adt(adt, _) => {
+                    summary.needs_post_analysis_resolve = true;
+                    if is_panic_location_item(tcx, adt.did()) {
+                        summary.violations.push(CtfeViolation::new(
+                            CtfeViolationKind::CtfePanicLocationType,
+                            def_path(tcx, adt.did()),
+                            format!(
+                                "compile-time body `{owner_path}` mentions the type \
+                                 `core::panic::Location`; caller locations depend on build paths \
+                                 and source layout",
+                            ),
+                        ));
+                    }
                 }
-                ty::FnDef(did, _) | ty::Closure(did, _) => {
+                ty::FnDef(did, _) => {
+                    if tcx.trait_of_assoc(did).is_some()
+                        || tcx.is_lang_item(did, LangItem::DropGlue)
+                    {
+                        summary.needs_post_analysis_resolve = true;
+                    }
                     check_def_identity(tcx, owner_path, did, summary);
                     summary.callees.push(BodyKey::new(did, None));
+                }
+                ty::Closure(did, _) => {
+                    check_def_identity(tcx, owner_path, did, summary);
+                    summary.callees.push(BodyKey::new(did, None));
+                }
+                ty::Alias(..) => {
+                    summary.needs_post_analysis_resolve = true;
                 }
                 _ => {}
             }
         } else if let Some(ct) = arg.as_const()
             && let ty::ConstKind::Unevaluated(uv) = ct.kind()
         {
+            if tcx.trait_of_assoc(uv.def).is_some() {
+                summary.needs_post_analysis_resolve = true;
+            }
             summary.callees.push(BodyKey::new(uv.def, None));
         }
     }
@@ -1337,6 +1365,28 @@ fn unsize_introduces_dynamic<'tcx>(
     }
 }
 
+fn check_fn_pointer_coercion_def(
+    tcx: TyCtxt<'_>,
+    owner_path: &str,
+    did: DefId,
+    summary: &mut CtfeBodySummary,
+) {
+    // Not limited to non-exempt functions: a pointer to
+    // `Option::<T>::unwrap` calls it through a shim that reports the
+    // coercion site as the caller.
+    if def_requires_caller_location(tcx, did) {
+        summary.violations.push(CtfeViolation::new(
+            CtfeViolationKind::CtfeFnPtrTrackCaller,
+            def_path(tcx, did),
+            format!(
+                "compile-time body `{owner_path}` turns `#[track_caller]` item `{}` into a \
+                 function pointer",
+                def_path(tcx, did),
+            ),
+        ));
+    }
+}
+
 /// Visitor that summarizes one MIR body: what it refers to that the guard
 /// refuses, and which other bodies it can reach.
 struct CtfeMirScanner<'a, 'tcx> {
@@ -1358,6 +1408,9 @@ impl<'tcx> CtfeMirScanner<'_, 'tcx> {
                 scan_const_val(self.tcx, self.owner_path, cv, false, &mut self.summary);
             }
             mir::Const::Unevaluated(uv, _) => {
+                if self.tcx.trait_of_assoc(uv.def).is_some() {
+                    self.summary.needs_post_analysis_resolve = true;
+                }
                 scan_generic_args(self.tcx, self.owner_path, uv.args, &mut self.summary);
                 self.summary
                     .callees
@@ -1370,21 +1423,7 @@ impl<'tcx> CtfeMirScanner<'_, 'tcx> {
     }
 
     fn check_fn_pointer_coercion(&mut self, did: DefId) {
-        // Not limited to non-exempt functions: a pointer to
-        // `Option::<T>::unwrap` calls it through a shim that reports the
-        // coercion site as the caller.
-        if def_requires_caller_location(self.tcx, did) {
-            self.summary.violations.push(CtfeViolation::new(
-                CtfeViolationKind::CtfeFnPtrTrackCaller,
-                def_path(self.tcx, did),
-                format!(
-                    "compile-time body `{}` turns `#[track_caller]` item `{}` into a \
-                     function pointer",
-                    self.owner_path,
-                    def_path(self.tcx, did),
-                ),
-            ));
-        }
+        check_fn_pointer_coercion_def(self.tcx, self.owner_path, did, &mut self.summary);
     }
 }
 
@@ -1419,6 +1458,9 @@ impl<'tcx> MirVisitor<'tcx> for CtfeMirScanner<'_, 'tcx> {
                 match coercion {
                     PointerCoercion::ReifyFnPointer(_) => {
                         if let ty::FnDef(did, _) = *source_ty.kind() {
+                            if self.tcx.trait_of_assoc(did).is_some() {
+                                self.summary.needs_post_analysis_resolve = true;
+                            }
                             self.check_fn_pointer_coercion(did);
                         }
                     }
@@ -1456,34 +1498,49 @@ impl<'tcx> MirVisitor<'tcx> for CtfeMirScanner<'_, 'tcx> {
     }
 
     fn visit_terminator(&mut self, terminator: &mir::Terminator<'tcx>, location: mir::Location) {
-        if let mir::TerminatorKind::Call {
-            func,
-            args,
-            destination,
-            target,
-            ..
-        } = &terminator.kind
-        {
-            // Look at the type of the callee operand rather than only at
-            // constant operands: the callee can also be a local of
-            // function-item type.
-            let func_ty = func.ty(self.body, self.tcx);
-            if let ty::FnDef(callee, callee_args) = *func_ty.kind() {
-                if is_exempt_ctfe_diverging_panic_hook(self.tcx, callee, target.is_none()) {
-                    scan_generic_args(self.tcx, self.owner_path, callee_args, &mut self.summary);
-                    for arg in args {
-                        self.visit_operand(&arg.node, location);
+        match &terminator.kind {
+            mir::TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target,
+                ..
+            } => {
+                // Look at the type of the callee operand rather than only at
+                // constant operands: the callee can also be a local of
+                // function-item type.
+                let func_ty = func.ty(self.body, self.tcx);
+                if let ty::FnDef(callee, callee_args) = *func_ty.kind() {
+                    if is_exempt_ctfe_diverging_panic_hook(self.tcx, callee, target.is_none()) {
+                        scan_generic_args(
+                            self.tcx,
+                            self.owner_path,
+                            callee_args,
+                            &mut self.summary,
+                        );
+                        for arg in args {
+                            self.visit_operand(&arg.node, location);
+                        }
+                        self.visit_place(
+                            destination,
+                            PlaceContext::MutatingUse(MutatingUseContext::Call),
+                            location,
+                        );
+                        return;
                     }
-                    self.visit_place(
-                        destination,
-                        PlaceContext::MutatingUse(MutatingUseContext::Call),
-                        location,
-                    );
-                    return;
+                    if self.tcx.trait_of_assoc(callee).is_some()
+                        || self.tcx.is_lang_item(callee, LangItem::DropGlue)
+                    {
+                        self.summary.needs_post_analysis_resolve = true;
+                    }
+                    check_def_identity(self.tcx, self.owner_path, callee, &mut self.summary);
+                    self.summary.callees.push(BodyKey::new(callee, None));
                 }
-                check_def_identity(self.tcx, self.owner_path, callee, &mut self.summary);
-                self.summary.callees.push(BodyKey::new(callee, None));
             }
+            mir::TerminatorKind::Drop { .. } => {
+                self.summary.needs_post_analysis_resolve = true;
+            }
+            _ => {}
         }
         self.super_terminator(terminator, location);
     }
@@ -1534,6 +1591,366 @@ fn summarize_mir_body<'tcx>(
     summary.violations.sort();
     summary.violations.dedup();
     summary
+}
+
+/// Resolves a trait associated function or constant `(did, raw_args)` to its
+/// concrete implementation definition in `owner_def`'s post-analysis typing
+/// environment, if one can be determined statically.
+///
+/// `rustc` (`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`) accepts only function,
+/// static, and constant definition kinds in `Instance::try_resolve`
+/// ([`compiler/rustc_middle/src/ty/instance.rs` lines 500-521](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/ty/instance.rs#L500-L521)):
+///
+/// ```text
+/// pub fn try_resolve(
+///     tcx: TyCtxt<'tcx>,
+///     typing_env: ty::TypingEnv<'tcx>,
+///     def_id: DefId,
+///     args: GenericArgsRef<'tcx>,
+/// ) -> Result<Option<Instance<'tcx>>, ErrorGuaranteed> {
+///     assert_matches!(
+///         tcx.def_kind(def_id),
+///         DefKind::Fn
+///             | DefKind::AssocFn
+///             | DefKind::Const { .. }
+///             | DefKind::AssocConst { .. }
+///             | DefKind::AnonConst
+///             | DefKind::InlineConst
+///             | DefKind::Static { .. }
+///             | DefKind::Ctor(_, CtorKind::Fn)
+///             | DefKind::Closure
+///             | DefKind::SyntheticCoroutineBody,
+///         "`Instance::try_resolve` should only be used to resolve instances of \
+///         functions, statics, and consts; to resolve associated types, use \
+///         `try_normalize_erasing_regions`."
+///     );
+/// ```
+///
+/// This helper runs only after analysis and outside every query hook, so trait
+/// selection cannot form a query cycle with `mir_for_ctfe`. It returns `None`
+/// when `did` is not a trait associated function or constant, when arguments
+/// contain escaping bound variables, inference variables, or errors, or when
+/// resolution stays on `did` itself.
+fn resolve_trait_assoc<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner_def: DefId,
+    did: DefId,
+    raw_args: ty::GenericArgsRef<'tcx>,
+) -> Option<DefId> {
+    tcx.trait_of_assoc(did)?;
+    if !matches!(
+        tcx.def_kind(did),
+        DefKind::AssocFn | DefKind::AssocConst { .. }
+    ) {
+        return None;
+    }
+    let erased = tcx.erase_and_anonymize_regions(raw_args);
+    if erased.has_escaping_bound_vars()
+        || erased.has_non_region_infer()
+        || erased.references_error()
+    {
+        return None;
+    }
+    let resolve_env = if !erased.has_non_region_param() {
+        TypingEnv::fully_monomorphized()
+    } else {
+        TypingEnv::post_analysis(tcx, owner_def)
+    };
+    let norm_args = tcx
+        .try_normalize_erasing_regions(resolve_env, ty::Unnormalized::new_wip(erased))
+        .unwrap_or(erased);
+    if norm_args.has_escaping_bound_vars()
+        || norm_args.has_non_region_infer()
+        || norm_args.references_error()
+    {
+        return None;
+    }
+    let inst = ty::Instance::try_resolve(tcx, resolve_env, did, norm_args)
+        .ok()
+        .flatten()?;
+    let resolved = inst.def_id();
+    (resolved != did).then_some(resolved)
+}
+
+/// Post-analysis MIR visitor that resolves statically determinable trait
+/// implementations (calls, associated constants, and function-pointer
+/// coercions) and `const Drop` destructors reachable from a compile-time body.
+///
+/// Unmonomorphized generic `const { ... }` blocks and uncalled `const fn`
+/// items are never executed by the interpreter in the defining crate, so
+/// [`CtfeMirScanner`] sees only trait declarations (`Tr::f`, `HasConst::C`)
+/// and composite local/drop types (`Wrapper`). Running this visitor from
+/// [`drain_worklist`] after analysis — outside any query provider — closes
+/// those edges without risking query cycles.
+struct CtfePostAnalysisResolver<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    owner_def: DefId,
+    owner_path: &'a str,
+    body: &'a mir::Body<'tcx>,
+    summary: CtfeBodySummary,
+    visited_drop_tys: HashSet<ty::Ty<'tcx>>,
+}
+
+impl<'tcx> CtfePostAnalysisResolver<'_, 'tcx> {
+    fn resolve_walk(&mut self, iter: impl Iterator<Item = ty::GenericArg<'tcx>>) {
+        for arg in iter {
+            if let Some(inner_ty) = arg.as_type()
+                && let ty::FnDef(did, args) = *inner_ty.kind()
+                && let Some(resolved) = resolve_trait_assoc(self.tcx, self.owner_def, did, args)
+            {
+                check_def_identity(self.tcx, self.owner_path, resolved, &mut self.summary);
+                self.summary.callees.push(BodyKey::new(resolved, None));
+            } else if let Some(ct) = arg.as_const()
+                && let ty::ConstKind::Unevaluated(uv) = ct.kind()
+                && let Some(resolved) =
+                    resolve_trait_assoc(self.tcx, self.owner_def, uv.def, uv.args)
+            {
+                self.summary.callees.push(BodyKey::new(resolved, None));
+            }
+        }
+    }
+
+    fn resolve_mir_const(&mut self, constant: mir::Const<'tcx>) {
+        match constant {
+            mir::Const::Val(..) => {}
+            mir::Const::Unevaluated(uv, _) => {
+                if uv.promoted.is_none()
+                    && let Some(resolved) =
+                        resolve_trait_assoc(self.tcx, self.owner_def, uv.def, uv.args)
+                {
+                    self.summary.callees.push(BodyKey::new(resolved, None));
+                }
+                for arg in uv.args.iter() {
+                    self.resolve_walk(arg.walk());
+                }
+            }
+            mir::Const::Ty(_, ct) => {
+                self.resolve_walk(ct.walk());
+            }
+        }
+    }
+
+    /// Walks owned composite types reachable from `root_ty` for `const Drop`
+    /// implementations (`AdtDef::destructor` with compile-time MIR).
+    ///
+    /// `rustc` (`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`) exposes an ADT's
+    /// `Drop` implementation through `AdtDef::destructor`
+    /// ([`compiler/rustc_middle/src/ty/adt.rs` lines 735-737](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_middle/src/ty/adt.rs#L735-L737)):
+    ///
+    /// ```text
+    /// pub fn destructor(self, tcx: TyCtxt<'tcx>) -> Option<Destructor> {
+    ///     tcx.adt_destructor(self.did())
+    /// }
+    /// ```
+    ///
+    /// Ordinary (non-`const`) `Drop` implementations cannot run during CTFE
+    /// and are skipped (`!has_ctfe_mir`). References, raw pointers, unions,
+    /// `ManuallyDrop`, and `PhantomData` do not drop their inner types and
+    /// stop the descent.
+    fn scan_const_drop_ty(&mut self, root_ty: ty::Ty<'tcx>) {
+        self.scan_const_drop_ty_inner(root_ty, DROP_WALK_DEPTH_LIMIT);
+    }
+
+    fn scan_const_drop_ty_inner(&mut self, root_ty: ty::Ty<'tcx>, depth: usize) {
+        if depth == 0 || !self.visited_drop_tys.insert(root_ty) {
+            return;
+        }
+        let ty = if matches!(root_ty.kind(), ty::Alias(..))
+            && !root_ty.has_escaping_bound_vars()
+            && !root_ty.has_non_region_infer()
+            && !root_ty.references_error()
+        {
+            let erased = self.tcx.erase_and_anonymize_regions(root_ty);
+            let env = if !erased.has_non_region_param() {
+                TypingEnv::fully_monomorphized()
+            } else {
+                TypingEnv::post_analysis(self.tcx, self.owner_def)
+            };
+            self.tcx
+                .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(erased))
+                .unwrap_or(root_ty)
+        } else {
+            root_ty
+        };
+        if ty != root_ty && !self.visited_drop_tys.insert(ty) {
+            return;
+        }
+        match *ty.kind() {
+            ty::Adt(adt, adt_args) => {
+                if let Some(dtor) = adt.destructor(self.tcx)
+                    && has_ctfe_mir(self.tcx, dtor.did)
+                {
+                    check_def_identity(self.tcx, self.owner_path, dtor.did, &mut self.summary);
+                    self.summary.callees.push(BodyKey::new(dtor.did, None));
+                }
+                if !adt.is_manually_drop() && !adt.is_phantom_data() && !adt.is_union() {
+                    for variant in adt.variants() {
+                        for field in &variant.fields {
+                            let field_ty = field.ty(self.tcx, adt_args).skip_normalization();
+                            self.scan_const_drop_ty_inner(field_ty, depth - 1);
+                        }
+                    }
+                }
+            }
+            ty::Tuple(elems) => {
+                for elem in elems.iter() {
+                    self.scan_const_drop_ty_inner(elem, depth - 1);
+                }
+            }
+            ty::Array(elem, _) | ty::Slice(elem) | ty::Pat(elem, _) => {
+                self.scan_const_drop_ty_inner(elem, depth - 1);
+            }
+            ty::Closure(_, args) => {
+                self.scan_const_drop_ty_inner(args.as_closure().tupled_upvars_ty(), depth - 1);
+            }
+            ty::CoroutineClosure(_, args) => {
+                self.scan_const_drop_ty_inner(
+                    args.as_coroutine_closure().tupled_upvars_ty(),
+                    depth - 1,
+                );
+            }
+            ty::Coroutine(_, args) => {
+                self.scan_const_drop_ty_inner(args.as_coroutine().tupled_upvars_ty(), depth - 1);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'tcx> MirVisitor<'tcx> for CtfePostAnalysisResolver<'_, 'tcx> {
+    fn visit_ty(&mut self, ty: ty::Ty<'tcx>, _ctx: mir::visit::TyContext) {
+        self.resolve_walk(ty.walk());
+    }
+
+    fn visit_const_operand(&mut self, constant: &mir::ConstOperand<'tcx>, location: mir::Location) {
+        self.resolve_mir_const(constant.const_);
+        self.super_const_operand(constant, location);
+    }
+
+    fn visit_rvalue(&mut self, rvalue: &mir::Rvalue<'tcx>, location: mir::Location) {
+        if let mir::Rvalue::Cast(
+            mir::CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _),
+            operand,
+            _,
+        ) = rvalue
+        {
+            let source_ty = operand.ty(self.body, self.tcx);
+            if let ty::FnDef(did, args) = *source_ty.kind()
+                && let Some(resolved) = resolve_trait_assoc(self.tcx, self.owner_def, did, args)
+            {
+                check_fn_pointer_coercion_def(
+                    self.tcx,
+                    self.owner_path,
+                    resolved,
+                    &mut self.summary,
+                );
+                check_def_identity(self.tcx, self.owner_path, resolved, &mut self.summary);
+                self.summary.callees.push(BodyKey::new(resolved, None));
+            }
+        }
+        self.super_rvalue(rvalue, location);
+    }
+
+    fn visit_terminator(&mut self, terminator: &mir::Terminator<'tcx>, location: mir::Location) {
+        match &terminator.kind {
+            mir::TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target,
+                ..
+            } => {
+                let func_ty = func.ty(self.body, self.tcx);
+                if let ty::FnDef(callee, callee_args) = *func_ty.kind() {
+                    if is_exempt_ctfe_diverging_panic_hook(self.tcx, callee, target.is_none()) {
+                        for arg in callee_args.iter() {
+                            self.resolve_walk(arg.walk());
+                        }
+                        for arg in args {
+                            self.visit_operand(&arg.node, location);
+                        }
+                        self.visit_place(
+                            destination,
+                            PlaceContext::MutatingUse(MutatingUseContext::Call),
+                            location,
+                        );
+                        return;
+                    }
+                    if let Some(resolved) =
+                        resolve_trait_assoc(self.tcx, self.owner_def, callee, callee_args)
+                    {
+                        check_def_identity(self.tcx, self.owner_path, resolved, &mut self.summary);
+                        self.summary.callees.push(BodyKey::new(resolved, None));
+                    }
+                    if self.tcx.is_lang_item(callee, LangItem::DropGlue)
+                        && let Some(dropped_ty) = callee_args.types().next()
+                    {
+                        self.scan_const_drop_ty(dropped_ty);
+                    }
+                    for arg_ty in callee_args.types() {
+                        self.scan_const_drop_ty(arg_ty);
+                    }
+                }
+            }
+            mir::TerminatorKind::Drop { place, .. } => {
+                let dropped_ty = place.ty(self.body, self.tcx).ty;
+                self.scan_const_drop_ty(dropped_ty);
+            }
+            _ => {}
+        }
+        self.super_terminator(terminator, location);
+    }
+}
+
+/// Runs [`CtfePostAnalysisResolver`] on the cached compile-time MIR body of
+/// `key`, returning any additional violations and resolved callees.
+fn resolve_body_targets<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    key: BodyKey,
+    def_id: DefId,
+    owner_path: &str,
+    in_trusted_core: bool,
+) -> (Vec<CtfeViolation>, Vec<BodyKey>) {
+    let body: &'tcx mir::Body<'tcx> = match key.promoted {
+        Some(idx) => {
+            let Some(bodies) = promoted_bodies(tcx, def_id) else {
+                return (Vec::new(), Vec::new());
+            };
+            let Some(body) = bodies.get(mir::Promoted::from_u32(idx)) else {
+                return (Vec::new(), Vec::new());
+            };
+            body
+        }
+        None => {
+            if !has_ctfe_mir(tcx, def_id) || trivial_const_value(tcx, def_id).is_some() {
+                return (Vec::new(), Vec::new());
+            }
+            tcx.mir_for_ctfe(def_id)
+        }
+    };
+    let summary = CtfeBodySummary {
+        in_trusted_core,
+        path: owner_path.to_owned(),
+        ..CtfeBodySummary::default()
+    };
+    let mut resolver = CtfePostAnalysisResolver {
+        tcx,
+        owner_def: def_id,
+        owner_path,
+        body,
+        summary,
+        visited_drop_tys: HashSet::new(),
+    };
+    resolver.visit_body(body);
+    if let Some(required_consts) = body.required_consts.as_deref() {
+        for req in required_consts {
+            resolver.resolve_mir_const(req.const_);
+        }
+    }
+    for local in body.local_decls.iter() {
+        resolver.scan_const_drop_ty(local.ty);
+    }
+    (resolver.summary.violations, resolver.summary.callees)
 }
 
 /// The violation for running `did`, a `#[track_caller]` function that is not
@@ -2374,6 +2791,32 @@ fn drain_worklist(tcx: TyCtxt<'_>) {
             if !already_summarized {
                 force_summary(tcx, key, def_id);
             }
+            let resolve_meta: Option<(String, bool)> = with_state(|s| {
+                s.body_summaries
+                    .get(&key)
+                    .filter(|sum| sum.needs_post_analysis_resolve)
+                    .map(|sum| (sum.path.clone(), sum.in_trusted_core))
+            })
+            .flatten();
+            if let Some((owner_path, in_trusted_core)) = resolve_meta {
+                let (extra_violations, extra_callees) =
+                    resolve_body_targets(tcx, key, def_id, &owner_path, in_trusted_core);
+                with_state(|s| {
+                    if let Some(sum) = s.body_summaries.get_mut(&key) {
+                        sum.needs_post_analysis_resolve = false;
+                        if !extra_violations.is_empty() {
+                            sum.violations.extend(extra_violations);
+                            sum.violations.sort();
+                            sum.violations.dedup();
+                        }
+                        if !extra_callees.is_empty() {
+                            sum.callees.extend(extra_callees);
+                            sum.callees.sort();
+                            sum.callees.dedup();
+                        }
+                    }
+                });
+            }
             let callees: Vec<BodyKey> = with_state(|s| {
                 s.body_summaries
                     .get(&key)
@@ -2643,23 +3086,6 @@ pub fn eval_mir_const_audited<'tcx>(
                 .flatten()
                 .map(|instance| instance.def_id());
             let promoted = uv.promoted.map(|p| p.as_u32());
-            // For non-`core` items, record the constant body before attempting
-            // evaluation: an unmonomorphized generic `InlineConst` or promoted
-            // inside a captured dependency function fails with `TooGeneric`
-            // without running its body, yet still enters the captured MIR and
-            // must be scanned. Unmonomorphized `core` items (such as
-            // `core::any::type_name::<T>` called from a generic `Display` impl
-            // in `zerocopy`) are recorded only if evaluation produces a value.
-            if !is_trusted_core_crate(tcx, uv.def) {
-                record_selected_const_root(BodyKey::new(uv.def, promoted));
-                if let Some(resolved) = resolved_def
-                    && resolved != uv.def
-                    && uv.promoted.is_none()
-                    && !is_trusted_core_crate(tcx, resolved)
-                {
-                    record_selected_const_root(BodyKey::new(resolved, None));
-                }
-            }
             // See "A promoted constant named through another body" above.
             if let Some(promoted_idx) = uv.promoted
                 && let Some(resolved) = resolved_def
@@ -2673,6 +3099,23 @@ pub fn eval_mir_const_audited<'tcx>(
                     def_path(tcx, uv.def),
                     def_path(tcx, resolved),
                 ));
+            }
+            // For non-`core` items, record the constant body before attempting
+            // evaluation: an unmonomorphized generic `InlineConst` or promoted
+            // inside a captured dependency function fails with `TooGeneric`
+            // without running its body, yet still enters the captured MIR and
+            // must be scanned. Unmonomorphized `core` items (such as
+            // `core::any::type_name::<T>` called from a generic `Display` impl
+            // in `zerocopy`) are recorded only if evaluation produces a value.
+            if !is_trusted_core_crate(tcx, uv.def) {
+                record_selected_const_root(BodyKey::new(uv.def, promoted));
+            }
+            if let Some(resolved) = resolved_def
+                && resolved != uv.def
+                && uv.promoted.is_none()
+                && !is_trusted_core_crate(tcx, resolved)
+            {
+                record_selected_const_root(BodyKey::new(resolved, None));
             }
             let value = constant
                 .eval(tcx, typing_env, span)
@@ -2696,9 +3139,9 @@ pub fn eval_mir_const_audited<'tcx>(
                 }
             }
             if matches!(ct.kind(), ty::ConstKind::Value(_)) {
-                let value = constant
-                    .eval(tcx, typing_env, span)
-                    .map_err(|err| format!("type-level constant could not be evaluated: {err:?}"))?;
+                let value = constant.eval(tcx, typing_env, span).map_err(|err| {
+                    format!("type-level constant could not be evaluated: {err:?}")
+                })?;
                 check_serialized_const_value(tcx, "MIR constant", value)
             } else {
                 Err(format!("type-level constant is not a value: {constant:?}"))
@@ -2882,6 +3325,64 @@ fn collect_local_expansions(
         );
     }
     out
+}
+
+/// Procedural-macro crates loaded into `CStore` during this session.
+///
+/// `rustc` (`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`) dynamically loads a
+/// procedural-macro shared library as soon as the crate is registered in
+/// `CStore` — even if the local crate only imports it (`extern crate pm;` or
+/// `use pm::id;`) and never expands any of its macros
+/// ([`compiler/rustc_metadata/src/creader.rs` lines 646-659](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_metadata/src/creader.rs#L646-L659)):
+///
+/// ```text
+/// let raw_proc_macros = if crate_root.is_proc_macro_crate() {
+///     let temp_root;
+///     let (dlsym_source, dlsym_root) = match &host_lib {
+///         Some(host_lib) => (&host_lib.source, {
+///             temp_root = host_lib.metadata.get_root();
+///             &temp_root
+///         }),
+///         None => (&source, &crate_root),
+///     };
+///     let dlsym_dylib = dlsym_source.dylib.as_ref().expect("no dylib for a proc-macro crate");
+///     Some(self.dlsym_proc_macros(tcx.sess, dlsym_dylib, dlsym_root.stable_crate_id())?)
+/// } else {
+///     None
+/// };
+/// ```
+///
+/// Loading the shared library runs its native constructors (for example
+/// `.init_array`) in the compiler process. `CStore::all_proc_macro_def_ids`
+/// ([`compiler/rustc_metadata/src/creader.rs` lines 268-270](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_metadata/src/creader.rs#L268-L270))
+/// lists every macro exported by loaded proc-macro crates:
+///
+/// ```text
+/// pub fn all_proc_macro_def_ids(&self, tcx: TyCtxt<'_>) -> impl Iterator<Item = DefId> {
+///     self.iter_crate_data().flat_map(move |(krate, data)| data.proc_macros_for_crate(tcx, krate))
+/// }
+/// ```
+///
+/// To catch even an empty `proc-macro` crate that exports zero macros, we also
+/// check every loaded `CrateNum` in `tcx.crates(())` whose dependency kind is
+/// `MacrosOnly` and whose loaded artifact is solely a dynamic library. An
+/// unused `--extern pm=...` flag that the crate never references is never
+/// loaded into `CStore` and does not appear here.
+fn loaded_proc_macro_crates(tcx: TyCtxt<'_>) -> BTreeSet<CrateNum> {
+    let mut loaded: BTreeSet<CrateNum> = CStore::from_tcx(tcx)
+        .all_proc_macro_def_ids(tcx)
+        .map(|did| did.krate)
+        .collect();
+    for &cnum in tcx.crates(()) {
+        if loaded.contains(&cnum) || !tcx.crate_dep_kind(cnum).macros_only() {
+            continue;
+        }
+        let source = tcx.used_crate_source(cnum);
+        if source.dylib.is_some() && source.rlib.is_none() && source.rmeta.is_none() {
+            loaded.insert(cnum);
+        }
+    }
+    loaded
 }
 
 /// The spans of every documentation attribute in the local crate, with the
@@ -3128,6 +3629,7 @@ pub fn audit_ambient_channels(tcx: TyCtxt<'_>) {
     let mut opaque_value_bearing = false;
     let mut fs_macro_refused = false;
     let mut proc_macros: BTreeSet<String> = BTreeSet::new();
+    let mut expanded_proc_macro_crates: BTreeSet<CrateNum> = BTreeSet::new();
 
     let env_deps: BTreeSet<String> = tcx
         .sess
@@ -3172,6 +3674,7 @@ pub fn audit_ambient_channels(tcx: TyCtxt<'_>) {
                         ),
                     ));
                 }
+                expanded_proc_macro_crates.insert(def_id.krate);
                 proc_macros.insert(path);
             }
             let Some(name) = expn.builtin else {
@@ -3229,6 +3732,25 @@ pub fn audit_ambient_channels(tcx: TyCtxt<'_>) {
                 }
             }
         }
+    }
+
+    for cnum in loaded_proc_macro_crates(tcx) {
+        if expanded_proc_macro_crates.contains(&cnum) {
+            continue;
+        }
+        let crate_name = tcx.crate_name(cnum).as_str().to_owned();
+        if config.reject_proc_macros {
+            findings.push(CtfeViolation::new(
+                CtfeViolationKind::AmbientProcMacro,
+                crate_name.clone(),
+                format!(
+                    "procedural-macro crate `{crate_name}` was loaded into the compiler \
+                     process; loading a procedural-macro shared library executes native \
+                     code that cannot be audited from inside the compiler process"
+                ),
+            ));
+        }
+        proc_macros.insert(crate_name);
     }
 
     findings.extend(attribute_env_deps(

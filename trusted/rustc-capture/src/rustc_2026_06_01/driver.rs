@@ -835,21 +835,30 @@ fn collect_local_source_digests(
 }
 
 /// Derives a deterministic compilation unit identifier from the crate name and
-/// any `-C metadata=<hash>` flag passed by Cargo.
+/// any `-C metadata=<hash>` (or `--codegen metadata=<hash>`) flag passed by
+/// Cargo.
 pub fn derive_unit_id(crate_name: &str, rustc_args: &[String]) -> String {
     let mut metadata: Option<&str> = None;
     let mut iter = rustc_args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "-C" {
-            if let Some(val) = iter.next() {
-                if let Some(m) = val.strip_prefix("metadata=") {
-                    metadata = Some(m);
-                }
+        if arg == "--" {
+            break;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = iter.next()
+                && let Some(m) = val.strip_prefix("metadata=")
+            {
+                metadata = Some(m);
             }
-        } else if let Some(val) = arg.strip_prefix("-C") {
+        } else if let Some(val) = arg
+            .strip_prefix("-C")
+            .or_else(|| arg.strip_prefix("--codegen="))
+        {
             if let Some(m) = val.strip_prefix("metadata=") {
                 metadata = Some(m);
             }
+        } else if rustc_flag_takes_separate_value(arg) {
+            let _ = iter.next();
         }
     }
 
@@ -921,11 +930,8 @@ pub fn lean_module_segments_for_def_path(crate_name: &str, def_path: &str) -> Ve
     ]
 }
 
-/// Normalizes command-line arguments when invoked either directly or via Cargo
-/// `RUSTC_WRAPPER` / `RUSTC_WORKSPACE_WRAPPER` (where `args[1]` or `args[2]` is
-/// the `rustc` executable path).
-pub fn normalize_wrapper_args(raw_args: &[String]) -> Vec<String> {
-    let mut args: Vec<String> = if raw_args.len() >= 2 && is_rustc_executable_arg(&raw_args[1]) {
+fn strip_wrapper_prefix(raw_args: &[String]) -> Vec<String> {
+    if raw_args.len() >= 2 && is_rustc_executable_arg(&raw_args[1]) {
         raw_args[1..].to_vec()
     } else if raw_args.len() >= 3 && is_rustc_executable_arg(&raw_args[2]) {
         raw_args[2..].to_vec()
@@ -933,18 +939,124 @@ pub fn normalize_wrapper_args(raw_args: &[String]) -> Vec<String> {
         vec!["rustc".to_owned()]
     } else {
         raw_args.to_vec()
-    };
+    }
+}
+
+/// Inserts `--sysroot <sysroot>` before any `--` option terminator so that
+/// `--sysroot` is never treated as a positional input filename.
+fn insert_sysroot_arg(args: &mut Vec<String>, sysroot: String) {
+    let pos = args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(idx, arg)| (arg == "--").then_some(idx))
+        .unwrap_or(args.len());
+    args.splice(pos..pos, ["--sysroot".to_owned(), sysroot]);
+}
+
+/// Normalizes command-line arguments when invoked either directly or via Cargo
+/// `RUSTC_WRAPPER` / `RUSTC_WORKSPACE_WRAPPER` (where `args[1]` or `args[2]` is
+/// the `rustc` executable path).
+pub fn normalize_wrapper_args(raw_args: &[String]) -> Vec<String> {
+    let mut args = strip_wrapper_prefix(raw_args);
 
     // Ensure `--sysroot` is present so `rustc_driver` can locate `core` and
     // `std` when linked as a standalone wrapper binary.
-    if !has_sysroot_arg(&args) {
-        if let Some(sysroot) = detect_sysroot(&args[0]) {
-            args.push("--sysroot".to_owned());
-            args.push(sysroot);
-        }
+    if !has_sysroot_arg(&args)
+        && let Some(sysroot) = detect_sysroot(&args[0])
+    {
+        insert_sysroot_arg(&mut args, sysroot);
     }
 
     args
+}
+
+/// Normalized arguments ready for inspection and compiler execution.
+struct PreparedCompilerArgs {
+    /// Arguments with `@file` response files expanded once (matching
+    /// `rustc_driver`), used for capture-eligibility filtering, unit-ID
+    /// derivation, and `--sysroot` detection.
+    expanded: Vec<String>,
+    /// Arguments passed to `rustc_driver::run_compiler`. Equal to `expanded`
+    /// unless an expanded token itself starts with `@`, in which case the
+    /// unexpanded list (plus `--sysroot` if needed) is forwarded so
+    /// `rustc_driver` performs exact single-level expansion rather than
+    /// expanding a literal `@...` token a second time.
+    for_compiler: Vec<String>,
+}
+
+/// Expands `@file` argument files once using `rustc`'s own expander so
+/// capture-eligibility filtering, unit-ID derivation, and `--sysroot`
+/// detection see the same flags `rustc_driver::run_compiler` will parse.
+///
+/// `rustc` (`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`) expands `@file`
+/// arguments immediately after dropping `argv[0]`
+/// ([`compiler/rustc_driver_impl/src/lib.rs` lines 182-184](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_driver_impl/src/lib.rs#L182-L184),
+/// [`compiler/rustc_driver_impl/src/args.rs` lines 100-112](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_driver_impl/src/args.rs#L100-L112)):
+///
+/// ```text
+/// let at_args = at_args.get(1..).unwrap_or_default();
+///
+/// let args = args::arg_expand_all(&default_early_dcx, at_args);
+/// ```
+///
+/// ```text
+/// pub fn arg_expand_all(early_dcx: &EarlyDiagCtxt, at_args: &[String]) -> Vec<String> {
+///     let mut expander = Expander::default();
+///     let mut result = Ok(());
+///     for arg in at_args {
+///         if let Err(err) = expander.arg(arg) {
+///             result = Err(early_dcx.early_err(format!("failed to load argument file: {err}")));
+///         }
+///     }
+///     if let Err(guar) = result {
+///         guar.raise_fatal();
+///     }
+///     expander.finish()
+/// }
+/// ```
+fn expand_argfiles(stripped: &[String]) -> Result<Vec<String>, ()> {
+    let Some((prog, rest)) = stripped.split_first() else {
+        return Ok(vec!["rustc".to_owned()]);
+    };
+    if !rest.iter().any(|arg| arg.starts_with('@')) {
+        return Ok(stripped.to_vec());
+    }
+    let mut expanded_tail: Option<Vec<String>> = None;
+    let exit = rustc_driver::catch_with_exit_code(|| {
+        let early_dcx = EarlyDiagCtxt::new(ErrorOutputType::default());
+        expanded_tail = Some(rustc_driver::args::arg_expand_all(&early_dcx, rest));
+    });
+    if exit != std::process::ExitCode::SUCCESS {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(1 + expanded_tail.as_ref().map_or(0, Vec::len));
+    out.push(prog.clone());
+    if let Some(tail) = expanded_tail {
+        out.extend(tail);
+    }
+    Ok(out)
+}
+
+fn prepare_compiler_args(raw_args: &[String]) -> Result<PreparedCompilerArgs, ()> {
+    let mut unexpanded = strip_wrapper_prefix(raw_args);
+    let mut expanded = expand_argfiles(&unexpanded)?;
+    if !has_sysroot_arg(&expanded)
+        && let Some(sysroot) = detect_sysroot(&expanded[0])
+    {
+        insert_sysroot_arg(&mut expanded, sysroot.clone());
+        insert_sysroot_arg(&mut unexpanded, sysroot);
+    }
+    let has_literal_at = expanded[1..].iter().any(|arg| arg.starts_with('@'));
+    let for_compiler = if has_literal_at {
+        unexpanded
+    } else {
+        expanded.clone()
+    };
+    Ok(PreparedCompilerArgs {
+        expanded,
+        for_compiler,
+    })
 }
 
 fn is_rustc_executable_arg(arg: &str) -> bool {
@@ -956,8 +1068,19 @@ fn is_rustc_executable_arg(arg: &str) -> bool {
 }
 
 fn has_sysroot_arg(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| arg == "--sysroot" || arg.starts_with("--sysroot="))
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            return false;
+        }
+        if arg == "--sysroot" || arg.starts_with("--sysroot=") {
+            return true;
+        }
+        if rustc_flag_takes_separate_value(arg) {
+            let _ = iter.next();
+        }
+    }
+    false
 }
 
 fn detect_sysroot(rustc_bin: &str) -> Option<String> {
@@ -1011,7 +1134,11 @@ fn detect_sysroot(rustc_bin: &str) -> Option<String> {
 
 /// Returns `true` if `arg` is a `rustc` flag whose value is supplied as the
 /// immediately following command-line token (so that value must not be
-/// mistaken for a positional `.rs` crate-root argument).
+/// mistaken for a positional crate-root argument).
+///
+/// Matches every `OptionKind::Opt` and `OptionKind::Multi` entry in
+/// `rustc_optgroups` of `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`
+/// ([`compiler/rustc_session/src/config.rs` lines 1747-1890](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_session/src/config.rs#L1747-L1890)).
 fn rustc_flag_takes_separate_value(arg: &str) -> bool {
     matches!(
         arg,
@@ -1044,6 +1171,7 @@ fn rustc_flag_takes_separate_value(arg: &str) -> bool {
             | "--json"
             | "--color"
             | "--remap-path-prefix"
+            | "--remap-path-scope"
             | "--env-set"
             | "--diagnostic-width"
             | "--print"
@@ -1051,9 +1179,71 @@ fn rustc_flag_takes_separate_value(arg: &str) -> bool {
     )
 }
 
+/// Whether `arg` is a short-option cluster containing `-V` or `-h` (such as
+/// `-V`, `-vV`, `-Vv`, `-h`, or `-vh`).
+///
+/// Only short flags without values (`-g`, `-O`, `-v`, `-V`, `-h`) may precede
+/// `-V` or `-h` in a cluster; every value-taking short option (`-L`, `-o`,
+/// `-C`, ...) consumes the rest of the token as its value.
+fn is_short_version_or_help_flag(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('-') {
+        return false;
+    }
+    let mut has_version_or_help = false;
+    for ch in rest.chars() {
+        match ch {
+            'V' | 'h' => has_version_or_help = true,
+            'g' | 'O' | 'v' => {}
+            _ => return false,
+        }
+    }
+    has_version_or_help
+}
+
+/// Whether a `--print=<req>` request makes `rustc` stop before compiling the
+/// crate.
+///
+/// `rustc` (`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`) continues full
+/// compilation when every `--print` request is `native-static-libs` or
+/// `link-args`
+/// ([`compiler/rustc_driver_impl/src/lib.rs` lines 630-634](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_driver_impl/src/lib.rs#L630-L634)):
+///
+/// ```text
+/// // NativeStaticLibs and LinkArgs are special - printed during linking
+/// // (empty iterator returns true)
+/// if sess.opts.prints.iter().all(|p| p.kind == NativeStaticLibs || p.kind == LinkArgs) {
+///     return Compilation::Continue;
+/// }
+/// ```
+///
+/// Passing `--print=native-static-libs` or `--print=link-args` therefore must
+/// not bypass the capture guard.
+fn print_request_stops_compilation(req: &str) -> bool {
+    let kind = req.split_once('=').map_or(req, |(k, _)| k);
+    !matches!(kind, "native-static-libs" | "link-args")
+}
+
 /// Returns `true` if `rustc_args` represents a crate compilation that should
-/// be captured (rather than `--version`, `--print`, or Cargo's `___` probe /
-/// `build_script_build`).
+/// be captured (rather than `--version`, an early-exit `--print`, or Cargo's
+/// `___` probe / `build_script_build`).
+///
+/// Any positional filename (not only paths ending in `.rs`) is recognized as a
+/// crate root, matching `rustc`'s `make_input`
+/// ([`compiler/rustc_driver_impl/src/lib.rs` lines 382-416](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_driver_impl/src/lib.rs#L382-L416)):
+///
+/// ```text
+/// fn make_input(early_dcx: &EarlyDiagCtxt, free_matches: &[String]) -> Option<Input> {
+///     match free_matches {
+///         [] => None, // no input: we will exit early,
+///         [ifile] if ifile == "-" => {
+/// ```
+///
+/// ```text
+///         [ifile] => Some(Input::File(PathBuf::from(ifile))),
+/// ```
 pub fn should_run_capture_for_args(rustc_args: &[String]) -> bool {
     let mut crate_name: Option<&str> = None;
     let mut is_proc_macro = false;
@@ -1062,44 +1252,49 @@ pub fn should_run_capture_for_args(rustc_args: &[String]) -> bool {
     let mut iter = rustc_args.iter().skip(1);
     while let Some(arg) = iter.next() {
         if arg == "--" {
-            if let Some(pos) = iter.next()
-                && (pos.ends_with(".rs") || pos == "-")
-            {
+            if let Some(pos) = iter.next() {
                 input_file = Some(pos.as_str());
             }
             break;
         }
         if arg == "--version"
-            || arg == "-V"
-            || arg == "-vV"
             || arg == "--help"
-            || arg == "-h"
-            || arg == "--print"
-            || arg.starts_with("--print=")
+            || is_short_version_or_help_flag(arg)
             || arg == "--explain"
             || arg.starts_with("--explain=")
         {
             return false;
         }
-        if arg == "--crate-name" {
+        if arg == "--print" {
+            if iter
+                .next()
+                .is_none_or(|req| print_request_stops_compilation(req))
+            {
+                return false;
+            }
+        } else if let Some(req) = arg.strip_prefix("--print=") {
+            if print_request_stops_compilation(req) {
+                return false;
+            }
+        } else if arg == "--crate-name" {
             if let Some(name) = iter.next() {
                 crate_name = Some(name.as_str());
             }
         } else if let Some(name) = arg.strip_prefix("--crate-name=") {
             crate_name = Some(name);
         } else if arg == "--crate-type" {
-            if let Some(kind) = iter.next() {
-                if kind == "proc-macro" {
-                    is_proc_macro = true;
-                }
+            if let Some(kind) = iter.next()
+                && kind.split(',').any(|k| k == "proc-macro")
+            {
+                is_proc_macro = true;
             }
         } else if let Some(kind) = arg.strip_prefix("--crate-type=") {
-            if kind == "proc-macro" {
+            if kind.split(',').any(|k| k == "proc-macro") {
                 is_proc_macro = true;
             }
         } else if rustc_flag_takes_separate_value(arg) {
             let _ = iter.next();
-        } else if arg == "-" || (!arg.starts_with('-') && arg.ends_with(".rs")) {
+        } else if arg == "-" || !arg.starts_with('-') {
             input_file = Some(arg.as_str());
         }
     }
@@ -1288,7 +1483,7 @@ fn unit_id_from_args(rustc_args: &[String], unit_id_override: Option<&str>) -> O
             if let Some(pos) = iter.next() {
                 if pos == "-" {
                     input_stem = Some("rust_out".to_owned());
-                } else if pos.ends_with(".rs") {
+                } else {
                     input_stem = Path::new(pos)
                         .file_stem()
                         .and_then(|stem| stem.to_str())
@@ -1305,7 +1500,7 @@ fn unit_id_from_args(rustc_args: &[String], unit_id_override: Option<&str>) -> O
             let _ = iter.next();
         } else if arg == "-" {
             input_stem = Some("rust_out".to_owned());
-        } else if !arg.starts_with('-') && arg.ends_with(".rs") {
+        } else if !arg.starts_with('-') {
             input_stem = Path::new(arg)
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -1364,19 +1559,31 @@ pub fn run_capture_with_config(
     capture_filter: Option<String>,
     guard_config: CtfeGuardConfig,
 ) -> CaptureOutcome {
-    let rustc_args = normalize_wrapper_args(raw_args);
+    let Ok(prepared) = prepare_compiler_args(raw_args) else {
+        return CaptureOutcome {
+            exit_code: rustc_driver::EXIT_FAILURE,
+            report: None,
+            manifest_published: false,
+        };
+    };
 
     if let Some(dir) = capture_dir {
-        if should_run_capture_for_args(&rustc_args) {
-            let callbacks = AnnealCaptureCallbacks::new(dir, unit_id_override, rustc_args.clone())
-                .with_filter(capture_filter);
-            return run_capture_session(&rustc_args, callbacks, guard_config);
+        if should_run_capture_for_args(&prepared.expanded) {
+            let callbacks =
+                AnnealCaptureCallbacks::new(dir, unit_id_override, prepared.expanded.clone())
+                    .with_filter(capture_filter);
+            return run_capture_session(
+                &prepared.expanded,
+                &prepared.for_compiler,
+                callbacks,
+                guard_config,
+            );
         }
     }
 
     let mut callbacks = PassThroughCallbacks;
     let exit_code = rustc_driver::catch_with_exit_code(|| {
-        rustc_driver::run_compiler(&rustc_args, &mut callbacks);
+        rustc_driver::run_compiler(&prepared.for_compiler, &mut callbacks);
     });
     CaptureOutcome {
         exit_code: if exit_code == std::process::ExitCode::SUCCESS {
@@ -1392,7 +1599,8 @@ pub fn run_capture_with_config(
 /// Runs one guarded capture session with `callbacks` and decides whether
 /// to publish its manifest; see [`run_capture_with_config`].
 fn run_capture_session(
-    rustc_args: &[String],
+    expanded_args: &[String],
+    compiler_args: &[String],
     mut callbacks: AnnealCaptureCallbacks,
     guard_config: CtfeGuardConfig,
 ) -> CaptureOutcome {
@@ -1407,7 +1615,7 @@ fn run_capture_session(
         }
     };
 
-    if let Some(unit_id) = unit_id_from_args(rustc_args, callbacks.unit_id_override.as_deref())
+    if let Some(unit_id) = unit_id_from_args(expanded_args, callbacks.unit_id_override.as_deref())
         && let Err(err) = remove_stale_unit_manifest(&callbacks.capture_dir.join(unit_id))
     {
         return fail(Some(err), None);
@@ -1415,7 +1623,7 @@ fn run_capture_session(
 
     let session = ctfe::SessionGuard::enter(guard_config);
     let exit_code = rustc_driver::catch_with_exit_code(|| {
-        rustc_driver::run_compiler(rustc_args, &mut callbacks);
+        rustc_driver::run_compiler(compiler_args, &mut callbacks);
     });
     let compiler_succeeded = exit_code == std::process::ExitCode::SUCCESS;
     let captured = callbacks.analysis_completed && callbacks.capture_error.is_none();
@@ -1487,8 +1695,19 @@ pub(crate) fn run_capture_from_source_string_for_test(
     source: &str,
     guard_config: CtfeGuardConfig,
 ) -> CaptureOutcome {
-    let rustc_args = normalize_wrapper_args(raw_args);
-    let mut callbacks = AnnealCaptureCallbacks::new(capture_dir, None, rustc_args.clone());
+    let Ok(prepared) = prepare_compiler_args(raw_args) else {
+        return CaptureOutcome {
+            exit_code: rustc_driver::EXIT_FAILURE,
+            report: None,
+            manifest_published: false,
+        };
+    };
+    let mut callbacks = AnnealCaptureCallbacks::new(capture_dir, None, prepared.expanded.clone());
     callbacks.stdin_source_for_test = Some(source.to_owned());
-    run_capture_session(&rustc_args, callbacks, guard_config)
+    run_capture_session(
+        &prepared.expanded,
+        &prepared.for_compiler,
+        callbacks,
+        guard_config,
+    )
 }
