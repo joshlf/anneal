@@ -390,6 +390,34 @@ fn is_primary_package_env(crate_name: &str) -> bool {
     true
 }
 
+/// Removes partially written `.lean` files if `capture_crate_unit` returns
+/// an error before handing them to [`PendingCapture`].
+struct WrittenFilesGuard {
+    files: Vec<PathBuf>,
+}
+
+impl WrittenFilesGuard {
+    fn new() -> Self {
+        Self { files: Vec::new() }
+    }
+
+    fn push(&mut self, path: PathBuf) {
+        self.files.push(path);
+    }
+
+    fn into_vec(mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.files)
+    }
+}
+
+impl Drop for WrittenFilesGuard {
+    fn drop(&mut self) {
+        for path in &self.files {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Extracts all local MIR items, reachable `.rmeta` / sysroot (`core`/`alloc`)
 /// callee bodies, layouts, source digests, and contract roles for the current
 /// crate and writes `<capture_dir>/<unit_id>/Mir/<Crate>/<Item>.lean` along
@@ -411,7 +439,7 @@ fn capture_crate_unit<'tcx>(
             unit_dir.display()
         )
     })?;
-    let mut written_files: Vec<PathBuf> = Vec::new();
+    let mut written_files = WrittenFilesGuard::new();
 
     let is_primary_package = is_primary_package_env(&crate_name);
     let rust_sources = collect_local_source_digests(tcx, is_primary_package);
@@ -728,7 +756,7 @@ fn capture_crate_unit<'tcx>(
     Ok(PendingCapture {
         manifest_path: unit_dir.join(UNIT_MANIFEST_FILE_NAME),
         manifest_json: unit_manifest.to_json_string(),
-        written_files,
+        written_files: written_files.into_vec(),
     })
 }
 
@@ -1035,7 +1063,7 @@ pub fn should_run_capture_for_args(rustc_args: &[String]) -> bool {
     while let Some(arg) = iter.next() {
         if arg == "--" {
             if let Some(pos) = iter.next()
-                && pos.ends_with(".rs")
+                && (pos.ends_with(".rs") || pos == "-")
             {
                 input_file = Some(pos.as_str());
             }
@@ -1071,7 +1099,7 @@ pub fn should_run_capture_for_args(rustc_args: &[String]) -> bool {
             }
         } else if rustc_flag_takes_separate_value(arg) {
             let _ = iter.next();
-        } else if !arg.starts_with('-') && arg.ends_with(".rs") {
+        } else if arg == "-" || (!arg.starts_with('-') && arg.ends_with(".rs")) {
             input_file = Some(arg.as_str());
         }
     }
@@ -1257,13 +1285,15 @@ fn unit_id_from_args(rustc_args: &[String], unit_id_override: Option<&str>) -> O
     let mut iter = rustc_args.iter().skip(1);
     while let Some(arg) = iter.next() {
         if arg == "--" {
-            if let Some(pos) = iter.next()
-                && pos.ends_with(".rs")
-            {
-                input_stem = Path::new(pos)
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .map(|stem| stem.replace('-', "_"));
+            if let Some(pos) = iter.next() {
+                if pos == "-" {
+                    input_stem = Some("rust_out".to_owned());
+                } else if pos.ends_with(".rs") {
+                    input_stem = Path::new(pos)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .map(|stem| stem.replace('-', "_"));
+                }
             }
             break;
         }
@@ -1273,6 +1303,8 @@ fn unit_id_from_args(rustc_args: &[String], unit_id_override: Option<&str>) -> O
             crate_name = Some(name.to_owned());
         } else if rustc_flag_takes_separate_value(arg) {
             let _ = iter.next();
+        } else if arg == "-" {
+            input_stem = Some("rust_out".to_owned());
         } else if !arg.starts_with('-') && arg.ends_with(".rs") {
             input_stem = Path::new(arg)
                 .file_stem()

@@ -357,11 +357,31 @@ thread_local! {
     static SKIP_LATE_SCANS_FOR_TEST: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Makes capture sessions that this thread enters from now on skip (or
-/// stop skipping) the scans for new bodies after the audit.
+/// RAII guard that makes capture sessions entered on this thread skip the
+/// scans for new bodies that follow evaluations after the audit, restoring
+/// the previous setting on drop even if a test panics.
 #[cfg(test)]
-pub(crate) fn skip_late_scans_for_test(skip: bool) {
-    SKIP_LATE_SCANS_FOR_TEST.with(|flag| flag.set(skip));
+pub(crate) struct SkipLateScansGuard {
+    prev: bool,
+}
+
+#[cfg(test)]
+impl SkipLateScansGuard {
+    pub(crate) fn enable() -> Self {
+        let prev = SKIP_LATE_SCANS_FOR_TEST.with(|flag| {
+            let old = flag.get();
+            flag.set(true);
+            old
+        });
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for SkipLateScansGuard {
+    fn drop(&mut self) {
+        SKIP_LATE_SCANS_FOR_TEST.with(|flag| flag.set(self.prev));
+    }
 }
 
 impl CtfeAuditState {
@@ -2468,6 +2488,15 @@ fn force_summary(tcx: TyCtxt<'_>, key: BodyKey, def_id: DefId) {
 
 // --- Constants evaluated by the capture itself ----------------------------
 
+fn record_selected_const_root(key: BodyKey) {
+    with_state(|s| {
+        s.selected_const_roots.insert(key);
+        if !s.closed_bodies.contains(&key) {
+            s.pending_closure.insert(key);
+        }
+    });
+}
+
 /// Checks a constant value that the capture is about to write into a
 /// captured body.
 ///
@@ -2490,14 +2519,9 @@ fn check_serialized_const_value<'tcx>(
     let mut summary = CtfeBodySummary::default();
     scan_const_val(tcx, owner_path, value, true, &mut summary);
     if !summary.callees.is_empty() {
-        with_state(|s| {
-            for callee in &summary.callees {
-                s.selected_const_roots.insert(*callee);
-                if !s.closed_bodies.contains(callee) {
-                    s.pending_closure.insert(*callee);
-                }
-            }
-        });
+        for callee in &summary.callees {
+            record_selected_const_root(*callee);
+        }
     }
     if !summary.violations.is_empty() {
         let first = summary.violations[0].message.clone();
@@ -2618,16 +2642,34 @@ pub fn eval_mir_const_audited<'tcx>(
                 .ok()
                 .flatten()
                 .map(|instance| instance.def_id());
+            let promoted = uv.promoted.map(|p| p.as_u32());
+            // For non-`core` items, record the constant body before attempting
+            // evaluation: an unmonomorphized generic `InlineConst` or promoted
+            // inside a captured dependency function fails with `TooGeneric`
+            // without running its body, yet still enters the captured MIR and
+            // must be scanned. Unmonomorphized `core` items (such as
+            // `core::any::type_name::<T>` called from a generic `Display` impl
+            // in `zerocopy`) are recorded only if evaluation produces a value.
+            if !is_trusted_core_crate(tcx, uv.def) {
+                record_selected_const_root(BodyKey::new(uv.def, promoted));
+                if let Some(resolved) = resolved_def
+                    && resolved != uv.def
+                    && uv.promoted.is_none()
+                    && !is_trusted_core_crate(tcx, resolved)
+                {
+                    record_selected_const_root(BodyKey::new(resolved, None));
+                }
+            }
             // See "A promoted constant named through another body" above.
-            if let Some(promoted) = uv.promoted
+            if let Some(promoted_idx) = uv.promoted
                 && let Some(resolved) = resolved_def
                 && (resolved != uv.def
                     || promoted_bodies(tcx, uv.def)
-                        .is_none_or(|bodies| promoted.as_usize() >= bodies.len()))
+                        .is_none_or(|bodies| promoted_idx.as_usize() >= bodies.len()))
             {
                 return Err(format!(
                     "promoted constant {} of `{}` cannot be evaluated under `{}`",
-                    promoted.as_u32(),
+                    promoted_idx.as_u32(),
                     def_path(tcx, uv.def),
                     def_path(tcx, resolved),
                 ));
@@ -2635,37 +2677,33 @@ pub fn eval_mir_const_audited<'tcx>(
             let value = constant
                 .eval(tcx, typing_env, span)
                 .map_err(|err| format!("constant could not be evaluated: {err:?}"))?;
-            // Only a constant that produced a value is a root: a constant
-            // that is still too generic to evaluate (in the body of a
-            // generic callee, say) contributes nothing to the captured
-            // unit. Record both `uv.def` and its resolved impl (for trait
-            // associated constants).
-            let promoted = uv.promoted.map(|p| p.as_u32());
-            with_state(|s| {
-                let raw_key = BodyKey::new(uv.def, promoted);
-                s.selected_const_roots.insert(raw_key);
-                if !s.closed_bodies.contains(&raw_key) {
-                    s.pending_closure.insert(raw_key);
-                }
-                if let Some(resolved) = resolved_def
-                    && resolved != uv.def
-                {
-                    let res_key = BodyKey::new(resolved, promoted);
-                    s.selected_const_roots.insert(res_key);
-                    if !s.closed_bodies.contains(&res_key) {
-                        s.pending_closure.insert(res_key);
-                    }
-                }
-            });
+            record_selected_const_root(BodyKey::new(uv.def, promoted));
+            if let Some(resolved) = resolved_def
+                && resolved != uv.def
+                && uv.promoted.is_none()
+            {
+                record_selected_const_root(BodyKey::new(resolved, None));
+            }
             check_serialized_const_value(tcx, &def_path(tcx, uv.def), value)
         }
-        mir::Const::Ty(_, ct) if matches!(ct.kind(), ty::ConstKind::Value(_)) => {
-            let value = constant
-                .eval(tcx, typing_env, span)
-                .map_err(|err| format!("type-level constant could not be evaluated: {err:?}"))?;
-            check_serialized_const_value(tcx, "MIR constant", value)
+        mir::Const::Ty(_, ct) => {
+            for arg in ct.walk() {
+                if let Some(inner) = arg.as_const()
+                    && let ty::ConstKind::Unevaluated(uv) = inner.kind()
+                    && !is_trusted_core_crate(tcx, uv.def)
+                {
+                    record_selected_const_root(BodyKey::new(uv.def, None));
+                }
+            }
+            if matches!(ct.kind(), ty::ConstKind::Value(_)) {
+                let value = constant
+                    .eval(tcx, typing_env, span)
+                    .map_err(|err| format!("type-level constant could not be evaluated: {err:?}"))?;
+                check_serialized_const_value(tcx, "MIR constant", value)
+            } else {
+                Err(format!("type-level constant is not a value: {constant:?}"))
+            }
         }
-        mir::Const::Ty(..) => Err(format!("type-level constant is not a value: {constant:?}")),
     }
 }
 
@@ -3324,12 +3362,17 @@ fn check_source_files(tcx: TyCtxt<'_>, findings: &mut Vec<CtfeViolation>) {
                     continue;
                 };
                 match std::fs::canonicalize(path) {
-                    Ok(canonical) if canonical == canonical_root => root_seen = true,
-                    Ok(canonical) if canonical.starts_with(&canonical_dir) => {}
-                    Ok(_) => findings.push(outside(
-                        path,
-                        "lies outside the directory of the crate root",
-                    )),
+                    Ok(canonical) => {
+                        if canonical == canonical_root {
+                            root_seen = true;
+                        }
+                        if !canonical.starts_with(&canonical_dir) {
+                            findings.push(outside(
+                                path,
+                                "lies outside the directory of the crate root",
+                            ));
+                        }
+                    }
                     Err(err) => {
                         findings.push(outside(path, &format!("cannot be resolved: {err}")));
                     }

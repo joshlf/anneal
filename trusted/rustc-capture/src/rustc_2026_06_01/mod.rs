@@ -4688,9 +4688,10 @@ pub fn entry() -> u32 {
         // the dependency's constant and its helper are reachable but were
         // never scanned. The report must say so; silence would publish a
         // crate that was not audited.
-        ctfe::skip_late_scans_for_test(true);
-        let outcome = fx.capture("late_unscanned", source, &externs);
-        ctfe::skip_late_scans_for_test(false);
+        let outcome = {
+            let _skip = ctfe::SkipLateScansGuard::enable();
+            fx.capture("late_unscanned", source, &externs)
+        };
         assert_refused(
             &fx,
             "late_unscanned",
@@ -4777,5 +4778,170 @@ pub fn entry() -> (&'static (dyn Debug + Sync), u32) {
             &outcome,
             &[(K::CtfeForbiddenIntrinsic, "type_id")],
         );
+    }
+
+    #[test]
+    fn guard_audits_unmonomorphized_generic_consts_and_promoteds_in_dependencies() {
+        // Generic `InlineConst` and promoted bodies inside a captured
+        // dependency function fail evaluation with `TooGeneric` when called
+        // only from a generic local function, yet still enter the captured
+        // unit and must be scanned.
+        let fx = GuardFixture::new("dep_gen_unmono");
+        let dep = fx.build_dep(
+            "ctfe_dep",
+            "rlib",
+            r##"pub fn dep_gen_clean<T>() -> usize {
+    const { core::mem::size_of::<T>() }
+}
+
+pub fn dep_gen_fn_ptr<T>() -> fn(Option<T>) -> T {
+    const { Option::<T>::unwrap }
+}
+
+pub fn dep_gen_promoted<T>() -> &'static (fn(Option<T>) -> T) {
+    &(Option::<T>::unwrap as fn(Option<T>) -> T)
+}
+"##,
+            &[],
+        );
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+
+        // Positive control: a harmless generic inline constant in the
+        // dependency stays publishable.
+        let outcome = fx.capture(
+            "dep_gen_clean",
+            "pub fn local_gen<T>() -> usize { ctfe_dep::dep_gen_clean::<T>() }\n",
+            &externs,
+        );
+        assert_published(&fx, "dep_gen_clean", &outcome);
+
+        // Unmonomorphized `InlineConst` coercing `Option::<T>::unwrap`.
+        let outcome = fx.capture(
+            "dep_gen_fn_ptr",
+            "pub fn local_gen<T>() -> fn(Option<T>) -> T { ctfe_dep::dep_gen_fn_ptr::<T>() }\n",
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "dep_gen_fn_ptr",
+            &outcome,
+            &[(K::CtfeFnPtrTrackCaller, "unwrap")],
+        );
+        assert_kinds(
+            "dep_gen_fn_ptr",
+            guard_report(&outcome),
+            &[K::CtfeFnPtrTrackCaller],
+        );
+
+        // Unmonomorphized promoted coercing `Option::<T>::unwrap`.
+        let outcome = fx.capture(
+            "dep_gen_promoted",
+            "pub fn local_gen<T>() -> &'static (fn(Option<T>) -> T) {\n    ctfe_dep::dep_gen_promoted::<T>()\n}\n",
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "dep_gen_promoted",
+            &outcome,
+            &[(K::CtfeFnPtrTrackCaller, "unwrap")],
+        );
+        assert_kinds(
+            "dep_gen_promoted",
+            guard_report(&outcome),
+            &[K::CtfeFnPtrTrackCaller],
+        );
+    }
+
+    #[test]
+    fn guard_refuses_symlinked_crate_root_and_admits_cli_stdin_filtering() {
+        // CLI stdin (`-`) compilations must be captured and guarded, while
+        // Cargo's `--print` and `--crate-name ___` probes still pass through.
+        assert!(should_run_capture_for_args(&strings(&[
+            "rustc",
+            "--crate-name",
+            "from_stdin",
+            "--crate-type=lib",
+            "-",
+        ])));
+        assert!(!should_run_capture_for_args(&strings(&[
+            "rustc",
+            "--crate-name",
+            "___",
+            "--print=file-names",
+            "-",
+        ])));
+        assert!(!should_run_capture_for_args(&strings(&[
+            "rustc",
+            "--crate-name",
+            "___",
+            "--crate-type=lib",
+            "-",
+        ])));
+
+        // A `#[track_caller]` non-capturing closure coerced to a function
+        // pointer inside an unmonomorphized generic inline constant is
+        // refused via `ClosureFnPointer`.
+        expect_refusal(
+            "closure_fn_ptr_tracked",
+            r##"#![feature(closure_track_caller, stmt_expr_attributes)]
+pub fn g<T>() -> fn() -> u32 {
+    const { #[track_caller] || 1u32 }
+}
+"##,
+            &[],
+            &[
+                (K::CtfeFnPtrTrackCaller, "closure"),
+                (K::CtfeTrackCaller, "closure"),
+            ],
+        );
+
+        #[cfg(unix)]
+        {
+            // A crate root that is itself a symbolic link pointing outside
+            // its directory must be refused.
+            let fx = GuardFixture::new("symlink_crate_root");
+            let outside_root = fx.write("outside/evil_lib.rs", "pub const ONE: u32 = 1;\n");
+            let sym_root = fx.root.join("crate/lib.rs");
+            std::os::unix::fs::symlink(&outside_root, &sym_root).expect("create root symlink");
+            let args = fx.capture_args("symlink_root", &sym_root.to_string_lossy(), &[]);
+            let outcome = run_capture_with_config(
+                &args,
+                Some(fx.capture_dir()),
+                None,
+                None,
+                CtfeGuardConfig::strict(),
+            );
+            assert_refused(
+                &fx,
+                "symlink_root",
+                &outcome,
+                &[(K::AmbientFsSourceOutsideCrateDir, "crate/lib.rs")],
+            );
+            assert_kinds(
+                "symlink_root",
+                guard_report(&outcome),
+                &[K::AmbientFsSourceOutsideCrateDir],
+            );
+
+            // Positive control: when the crate *directory* is reached via a
+            // symlink, both the directory and root file canonicalize into
+            // the same directory and the crate stays publishable.
+            let fx = GuardFixture::new("symlink_crate_dir");
+            fx.write("real_crate/lib.rs", "pub mod sub;\n");
+            fx.write("real_crate/sub.rs", "pub const ONE: u32 = 1;\n");
+            let link_dir = fx.root.join("linked_crate");
+            std::os::unix::fs::symlink(fx.root.join("real_crate"), &link_dir)
+                .expect("create dir symlink");
+            let linked_root = link_dir.join("lib.rs");
+            let args = fx.capture_args("symlink_dir", &linked_root.to_string_lossy(), &[]);
+            let outcome = run_capture_with_config(
+                &args,
+                Some(fx.capture_dir()),
+                None,
+                None,
+                CtfeGuardConfig::strict(),
+            );
+            assert_published(&fx, "symlink_dir", &outcome);
+        }
     }
 }
