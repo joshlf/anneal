@@ -834,6 +834,18 @@ fn collect_local_source_digests(
     by_path.into_iter().collect()
 }
 
+/// If `arg` is a short-option cluster whose final option is `-C` (such as
+/// `-C`, `-gC`, `-Cmetadata=...`, or `-gCmetadata=...`), returns the remainder
+/// after `C` (`""` when the value is the next command-line token).
+fn parse_short_codegen_arg(arg: &str) -> Option<&str> {
+    let rest = arg.strip_prefix('-')?;
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    let trimmed = rest.trim_start_matches(['g', 'O', 'v']);
+    trimmed.strip_prefix('C')
+}
+
 /// Derives a deterministic compilation unit identifier from the crate name and
 /// any `-C metadata=<hash>` (or `--codegen metadata=<hash>`) flag passed by
 /// Cargo.
@@ -844,17 +856,23 @@ pub fn derive_unit_id(crate_name: &str, rustc_args: &[String]) -> String {
         if arg == "--" {
             break;
         }
-        if arg == "-C" || arg == "--codegen" {
+        if arg == "--codegen" {
             if let Some(val) = iter.next()
                 && let Some(m) = val.strip_prefix("metadata=")
             {
                 metadata = Some(m);
             }
-        } else if let Some(val) = arg
-            .strip_prefix("-C")
-            .or_else(|| arg.strip_prefix("--codegen="))
-        {
+        } else if let Some(val) = arg.strip_prefix("--codegen=") {
             if let Some(m) = val.strip_prefix("metadata=") {
+                metadata = Some(m);
+            }
+        } else if let Some(rest) = parse_short_codegen_arg(arg) {
+            let val = if rest.is_empty() {
+                iter.next().map(String::as_str)
+            } else {
+                Some(rest)
+            };
+            if let Some(m) = val.and_then(|v| v.strip_prefix("metadata=")) {
                 metadata = Some(m);
             }
         } else if rustc_flag_takes_separate_value(arg) {
@@ -1138,17 +1156,22 @@ fn detect_sysroot(rustc_bin: &str) -> Option<String> {
 ///
 /// Matches every `OptionKind::Opt` and `OptionKind::Multi` entry in
 /// `rustc_optgroups` of `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`
-/// ([`compiler/rustc_session/src/config.rs` lines 1747-1890](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_session/src/config.rs#L1747-L1890)).
+/// ([`compiler/rustc_session/src/config.rs` lines 1747-1890](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_session/src/config.rs#L1747-L1890)),
+/// including short-option clusters such as `-go` or `-gC` where value-less
+/// short flags (`-g`, `-O`, `-v`) precede a value-taking short option.
 fn rustc_flag_takes_separate_value(arg: &str) -> bool {
+    if let Some(rest) = arg.strip_prefix('-')
+        && !rest.is_empty()
+        && !rest.starts_with('-')
+    {
+        let trimmed = rest.trim_start_matches(['g', 'O', 'v']);
+        return matches!(trimmed, "o" | "L" | "l" | "C" | "Z" | "A" | "W" | "D" | "F");
+    }
     matches!(
         arg,
-        "-o" | "--out-dir"
-            | "-L"
-            | "-l"
+        "--out-dir"
             | "--extern"
-            | "-C"
             | "--codegen"
-            | "-Z"
             | "--cfg"
             | "--check-cfg"
             | "--emit"
@@ -1156,10 +1179,6 @@ fn rustc_flag_takes_separate_value(arg: &str) -> bool {
             | "--crate-name"
             | "--sysroot"
             | "--target"
-            | "-A"
-            | "-W"
-            | "-D"
-            | "-F"
             | "--allow"
             | "--warn"
             | "--deny"

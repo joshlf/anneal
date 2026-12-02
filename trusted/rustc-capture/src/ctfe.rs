@@ -74,9 +74,17 @@ const UNSIZE_DEPTH_LIMIT: usize = 64;
 /// searching for `const Drop` destructors.
 const DROP_WALK_DEPTH_LIMIT: usize = 64;
 
+/// Maximum call depth that [`resolve_body_targets`] follows when propagating
+/// concrete generic arguments through polymorphic compile-time callees.
+const INSTANTIATED_SCAN_DEPTH_LIMIT: usize = 16;
+
+/// Maximum number of instantiated callee scans performed per root body in
+/// [`resolve_body_targets`], bounding polymorphic recursion.
+const INSTANTIATED_SCAN_BUDGET: usize = 256;
+
 /// Deterministic key of one MIR body: a definition, or one of its promoted
 /// constants.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 struct BodyKey {
     krate: u32,
     index: u32,
@@ -1086,9 +1094,10 @@ fn scan_walk<'tcx>(
                         ));
                     }
                 }
-                ty::FnDef(did, _) => {
+                ty::FnDef(did, args) => {
                     if tcx.trait_of_assoc(did).is_some()
                         || tcx.is_lang_item(did, LangItem::DropGlue)
+                        || !args.is_empty()
                     {
                         summary.needs_post_analysis_resolve = true;
                     }
@@ -1409,7 +1418,7 @@ impl<'tcx> CtfeMirScanner<'_, 'tcx> {
                 scan_const_val(self.tcx, self.owner_path, cv, false, &mut self.summary);
             }
             mir::Const::Unevaluated(uv, _) => {
-                if self.tcx.trait_of_assoc(uv.def).is_some() {
+                if self.tcx.trait_of_assoc(uv.def).is_some() || !uv.args.is_empty() {
                     self.summary.needs_post_analysis_resolve = true;
                 }
                 scan_generic_args(self.tcx, self.owner_path, uv.args, &mut self.summary);
@@ -1531,6 +1540,7 @@ impl<'tcx> MirVisitor<'tcx> for CtfeMirScanner<'_, 'tcx> {
                     }
                     if self.tcx.trait_of_assoc(callee).is_some()
                         || self.tcx.is_lang_item(callee, LangItem::DropGlue)
+                        || !callee_args.is_empty()
                     {
                         self.summary.needs_post_analysis_resolve = true;
                     }
@@ -1644,7 +1654,7 @@ fn resolve_trait_assoc<'tcx>(
     owner_def: DefId,
     did: DefId,
     raw_args: ty::GenericArgsRef<'tcx>,
-) -> Option<DefId> {
+) -> Option<ty::Instance<'tcx>> {
     tcx.trait_of_assoc(did)?;
     if !matches!(
         tcx.def_kind(did),
@@ -1676,46 +1686,143 @@ fn resolve_trait_assoc<'tcx>(
     let inst = ty::Instance::try_resolve(tcx, resolve_env, did, norm_args)
         .ok()
         .flatten()?;
-    let resolved = inst.def_id();
-    (resolved != did).then_some(resolved)
+    (inst.def_id() != did).then_some(inst)
+}
+
+fn instantiate_args<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body_def: DefId,
+    substs: Option<ty::GenericArgsRef<'tcx>>,
+    raw_args: ty::GenericArgsRef<'tcx>,
+) -> ty::GenericArgsRef<'tcx> {
+    if let Some(s) = substs
+        && s.len() == tcx.generics_of(body_def).count()
+        && !raw_args.has_escaping_bound_vars()
+    {
+        ty::EarlyBinder::bind(raw_args)
+            .instantiate(tcx, s)
+            .skip_normalization()
+    } else {
+        raw_args
+    }
+}
+
+fn instantiate_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body_def: DefId,
+    substs: Option<ty::GenericArgsRef<'tcx>>,
+    raw_ty: ty::Ty<'tcx>,
+) -> ty::Ty<'tcx> {
+    if let Some(s) = substs
+        && s.len() == tcx.generics_of(body_def).count()
+        && !raw_ty.has_escaping_bound_vars()
+    {
+        ty::EarlyBinder::bind(raw_ty)
+            .instantiate(tcx, s)
+            .skip_normalization()
+    } else {
+        raw_ty
+    }
+}
+
+/// Whether `args` specializes at least one type or const parameter to a
+/// non-parameter argument (making an instantiated scan strictly more
+/// informative than scanning the callee uninstantiated).
+fn args_have_non_param_specialization<'tcx>(args: ty::GenericArgsRef<'tcx>) -> bool {
+    args.iter().any(|arg| {
+        arg.as_type()
+            .is_some_and(|ty| !matches!(ty.kind(), ty::Param(_)))
+            || arg
+                .as_const()
+                .is_some_and(|ct| !matches!(ct.kind(), ty::ConstKind::Param(_)))
+    })
 }
 
 /// Post-analysis MIR visitor that resolves statically determinable trait
 /// implementations (calls, associated constants, and function-pointer
-/// coercions) and `const Drop` destructors reachable from a compile-time body.
+/// coercions) and `const Drop` destructors reachable from a compile-time body,
+/// including through polymorphic helper calls specialized with concrete
+/// arguments.
 ///
 /// Unmonomorphized generic `const { ... }` blocks and uncalled `const fn`
 /// items are never executed by the interpreter in the defining crate, so
-/// [`CtfeMirScanner`] sees only trait declarations (`Tr::f`, `HasConst::C`)
-/// and composite local/drop types (`Wrapper`). Running this visitor from
-/// [`drain_worklist`] after analysis, on bodies whose MIR is already
-/// cached, closes those edges. [`resolve_trait_assoc`] describes the one
-/// case in which it runs inside a query provider and what a query cycle
-/// would lead to there.
+/// [`CtfeMirScanner`] sees only trait declarations (`Tr::f`, `HasConst::C`),
+/// generic wrapper calls (`call_tr::<u8>()`), and composite local/drop types
+/// (`Wrapper`). Running this visitor from [`drain_worklist`] after analysis,
+/// on bodies whose MIR is already cached, closes those edges up to
+/// [`INSTANTIATED_SCAN_DEPTH_LIMIT`] hops and [`INSTANTIATED_SCAN_BUDGET`]
+/// instantiated scans per root body. [`resolve_trait_assoc`] describes the one
+/// case in which it runs inside a query provider and what a query cycle would
+/// lead to there.
 struct CtfePostAnalysisResolver<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
-    owner_def: DefId,
+    /// Root body whose `param_env` owns any remaining generic parameters in
+    /// `substs`.
+    root_env_def: DefId,
+    /// Definition owning the MIR `body` currently being walked.
+    body_def: DefId,
     owner_path: &'a str,
     body: &'a mir::Body<'tcx>,
+    substs: Option<ty::GenericArgsRef<'tcx>>,
     summary: CtfeBodySummary,
     visited_drop_tys: HashSet<ty::Ty<'tcx>>,
+    instantiated_callees: Vec<(BodyKey, ty::GenericArgsRef<'tcx>)>,
 }
 
 impl<'tcx> CtfePostAnalysisResolver<'_, 'tcx> {
+    fn maybe_enqueue_instantiated(
+        &mut self,
+        target_key: BodyKey,
+        effective_args: ty::GenericArgsRef<'tcx>,
+    ) {
+        let target_def = target_key.def_id();
+        if self.tcx.intrinsic(target_def).is_some() {
+            return;
+        }
+        if target_key.promoted.is_none()
+            && (!has_ctfe_mir(self.tcx, target_def)
+                || trivial_const_value(self.tcx, target_def).is_some())
+        {
+            return;
+        }
+        let erased = self.tcx.erase_and_anonymize_regions(effective_args);
+        if erased.is_empty()
+            || erased.len() != self.tcx.generics_of(target_def).count()
+            || erased.has_escaping_bound_vars()
+            || erased.has_non_region_infer()
+            || erased.references_error()
+            || !args_have_non_param_specialization(erased)
+        {
+            return;
+        }
+        self.instantiated_callees.push((target_key, erased));
+    }
+
     fn resolve_walk(&mut self, iter: impl Iterator<Item = ty::GenericArg<'tcx>>) {
         for arg in iter {
             if let Some(inner_ty) = arg.as_type()
-                && let ty::FnDef(did, args) = *inner_ty.kind()
-                && let Some(resolved) = resolve_trait_assoc(self.tcx, self.owner_def, did, args)
+                && let ty::FnDef(did, raw_args) = *inner_ty.kind()
             {
-                check_def_identity(self.tcx, self.owner_path, resolved, &mut self.summary);
-                self.summary.callees.push(BodyKey::new(resolved, None));
+                let args = instantiate_args(self.tcx, self.body_def, self.substs, raw_args);
+                if let Some(inst) = resolve_trait_assoc(self.tcx, self.root_env_def, did, args) {
+                    let resolved = inst.def_id();
+                    check_def_identity(self.tcx, self.owner_path, resolved, &mut self.summary);
+                    self.summary.callees.push(BodyKey::new(resolved, None));
+                    self.maybe_enqueue_instantiated(BodyKey::new(resolved, None), inst.args);
+                } else {
+                    self.maybe_enqueue_instantiated(BodyKey::new(did, None), args);
+                }
             } else if let Some(ct) = arg.as_const()
                 && let ty::ConstKind::Unevaluated(uv) = ct.kind()
-                && let Some(resolved) =
-                    resolve_trait_assoc(self.tcx, self.owner_def, uv.def, uv.args)
             {
-                self.summary.callees.push(BodyKey::new(resolved, None));
+                let args = instantiate_args(self.tcx, self.body_def, self.substs, uv.args);
+                if let Some(inst) = resolve_trait_assoc(self.tcx, self.root_env_def, uv.def, args) {
+                    let resolved = inst.def_id();
+                    self.summary.callees.push(BodyKey::new(resolved, None));
+                    self.maybe_enqueue_instantiated(BodyKey::new(resolved, None), inst.args);
+                } else {
+                    self.maybe_enqueue_instantiated(BodyKey::new(uv.def, None), args);
+                }
             }
         }
     }
@@ -1724,11 +1831,17 @@ impl<'tcx> CtfePostAnalysisResolver<'_, 'tcx> {
         match constant {
             mir::Const::Val(..) => {}
             mir::Const::Unevaluated(uv, _) => {
+                let args = instantiate_args(self.tcx, self.body_def, self.substs, uv.args);
+                let promoted = uv.promoted.map(|p| p.as_u32());
                 if uv.promoted.is_none()
-                    && let Some(resolved) =
-                        resolve_trait_assoc(self.tcx, self.owner_def, uv.def, uv.args)
+                    && let Some(inst) =
+                        resolve_trait_assoc(self.tcx, self.root_env_def, uv.def, args)
                 {
+                    let resolved = inst.def_id();
                     self.summary.callees.push(BodyKey::new(resolved, None));
+                    self.maybe_enqueue_instantiated(BodyKey::new(resolved, None), inst.args);
+                } else {
+                    self.maybe_enqueue_instantiated(BodyKey::new(uv.def, promoted), args);
                 }
                 for arg in uv.args.iter() {
                     self.resolve_walk(arg.walk());
@@ -1774,7 +1887,7 @@ impl<'tcx> CtfePostAnalysisResolver<'_, 'tcx> {
             let env = if !erased.has_non_region_param() {
                 TypingEnv::fully_monomorphized()
             } else {
-                TypingEnv::post_analysis(self.tcx, self.owner_def)
+                TypingEnv::post_analysis(self.tcx, self.root_env_def)
             };
             self.tcx
                 .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(erased))
@@ -1845,17 +1958,20 @@ impl<'tcx> MirVisitor<'tcx> for CtfePostAnalysisResolver<'_, 'tcx> {
         ) = rvalue
         {
             let source_ty = operand.ty(self.body, self.tcx);
-            if let ty::FnDef(did, args) = *source_ty.kind()
-                && let Some(resolved) = resolve_trait_assoc(self.tcx, self.owner_def, did, args)
-            {
-                check_fn_pointer_coercion_def(
-                    self.tcx,
-                    self.owner_path,
-                    resolved,
-                    &mut self.summary,
-                );
-                check_def_identity(self.tcx, self.owner_path, resolved, &mut self.summary);
-                self.summary.callees.push(BodyKey::new(resolved, None));
+            if let ty::FnDef(did, raw_args) = *source_ty.kind() {
+                let args = instantiate_args(self.tcx, self.body_def, self.substs, raw_args);
+                if let Some(inst) = resolve_trait_assoc(self.tcx, self.root_env_def, did, args) {
+                    let resolved = inst.def_id();
+                    check_fn_pointer_coercion_def(
+                        self.tcx,
+                        self.owner_path,
+                        resolved,
+                        &mut self.summary,
+                    );
+                    check_def_identity(self.tcx, self.owner_path, resolved, &mut self.summary);
+                    self.summary.callees.push(BodyKey::new(resolved, None));
+                    self.maybe_enqueue_instantiated(BodyKey::new(resolved, None), inst.args);
+                }
             }
         }
         self.super_rvalue(rvalue, location);
@@ -1871,9 +1987,9 @@ impl<'tcx> MirVisitor<'tcx> for CtfePostAnalysisResolver<'_, 'tcx> {
                 ..
             } => {
                 let func_ty = func.ty(self.body, self.tcx);
-                if let ty::FnDef(callee, callee_args) = *func_ty.kind() {
+                if let ty::FnDef(callee, raw_callee_args) = *func_ty.kind() {
                     if is_exempt_ctfe_diverging_panic_hook(self.tcx, callee, target.is_none()) {
-                        for arg in callee_args.iter() {
+                        for arg in raw_callee_args.iter() {
                             self.resolve_walk(arg.walk());
                         }
                         for arg in args {
@@ -1886,11 +2002,17 @@ impl<'tcx> MirVisitor<'tcx> for CtfePostAnalysisResolver<'_, 'tcx> {
                         );
                         return;
                     }
-                    if let Some(resolved) =
-                        resolve_trait_assoc(self.tcx, self.owner_def, callee, callee_args)
+                    let callee_args =
+                        instantiate_args(self.tcx, self.body_def, self.substs, raw_callee_args);
+                    if let Some(inst) =
+                        resolve_trait_assoc(self.tcx, self.root_env_def, callee, callee_args)
                     {
+                        let resolved = inst.def_id();
                         check_def_identity(self.tcx, self.owner_path, resolved, &mut self.summary);
                         self.summary.callees.push(BodyKey::new(resolved, None));
+                        self.maybe_enqueue_instantiated(BodyKey::new(resolved, None), inst.args);
+                    } else {
+                        self.maybe_enqueue_instantiated(BodyKey::new(callee, None), callee_args);
                     }
                     if self.tcx.is_lang_item(callee, LangItem::DropGlue)
                         && let Some(dropped_ty) = callee_args.types().next()
@@ -1903,7 +2025,8 @@ impl<'tcx> MirVisitor<'tcx> for CtfePostAnalysisResolver<'_, 'tcx> {
                 }
             }
             mir::TerminatorKind::Drop { place, .. } => {
-                let dropped_ty = place.ty(self.body, self.tcx).ty;
+                let raw_ty = place.ty(self.body, self.tcx).ty;
+                let dropped_ty = instantiate_ty(self.tcx, self.body_def, self.substs, raw_ty);
                 self.scan_const_drop_ty(dropped_ty);
             }
             _ => {}
@@ -1912,8 +2035,24 @@ impl<'tcx> MirVisitor<'tcx> for CtfePostAnalysisResolver<'_, 'tcx> {
     }
 }
 
-/// Runs [`CtfePostAnalysisResolver`] on the cached compile-time MIR body of
-/// `key`, returning any additional violations and resolved callees.
+fn fetch_ctfe_body<'tcx>(tcx: TyCtxt<'tcx>, key: BodyKey) -> Option<&'tcx mir::Body<'tcx>> {
+    let def_id = key.def_id();
+    match key.promoted {
+        Some(idx) => promoted_bodies(tcx, def_id)?.get(mir::Promoted::from_u32(idx)),
+        None => {
+            if !has_ctfe_mir(tcx, def_id) || trivial_const_value(tcx, def_id).is_some() {
+                return None;
+            }
+            Some(tcx.mir_for_ctfe(def_id))
+        }
+    }
+}
+
+/// Runs [`CtfePostAnalysisResolver`] on the compile-time MIR body of `key` and
+/// on polymorphic callees reachable with specialized generic arguments (up to
+/// [`INSTANTIATED_SCAN_DEPTH_LIMIT`] hops and [`INSTANTIATED_SCAN_BUDGET`]
+/// instantiated scans), returning any additional violations and resolved
+/// callees.
 fn resolve_body_targets<'tcx>(
     tcx: TyCtxt<'tcx>,
     key: BodyKey,
@@ -1921,46 +2060,70 @@ fn resolve_body_targets<'tcx>(
     owner_path: &str,
     in_trusted_core: bool,
 ) -> (Vec<CtfeViolation>, Vec<BodyKey>) {
-    let body: &'tcx mir::Body<'tcx> = match key.promoted {
-        Some(idx) => {
-            let Some(bodies) = promoted_bodies(tcx, def_id) else {
-                return (Vec::new(), Vec::new());
-            };
-            let Some(body) = bodies.get(mir::Promoted::from_u32(idx)) else {
-                return (Vec::new(), Vec::new());
-            };
-            body
-        }
-        None => {
-            if !has_ctfe_mir(tcx, def_id) || trivial_const_value(tcx, def_id).is_some() {
-                return (Vec::new(), Vec::new());
+    let mut all_violations = Vec::new();
+    let mut all_callees = Vec::new();
+    let mut pending: VecDeque<(BodyKey, Option<ty::GenericArgsRef<'tcx>>, usize)> = VecDeque::new();
+    let mut seen_inst: HashSet<(BodyKey, ty::GenericArgsRef<'tcx>)> = HashSet::new();
+    let mut inst_scans = 0usize;
+    pending.push_back((key, None, 0));
+
+    while let Some((cur_key, substs, depth)) = pending.pop_front() {
+        let Some(body) = fetch_ctfe_body(tcx, cur_key) else {
+            continue;
+        };
+        let cur_def = cur_key.def_id();
+        let cur_path = if cur_def == def_id {
+            owner_path.to_owned()
+        } else {
+            def_path(tcx, cur_def)
+        };
+        let cur_in_core = if cur_def == def_id {
+            in_trusted_core
+        } else {
+            is_trusted_core_crate(tcx, cur_def)
+        };
+        let summary = CtfeBodySummary {
+            in_trusted_core: cur_in_core,
+            path: cur_path.clone(),
+            ..CtfeBodySummary::default()
+        };
+        let mut resolver = CtfePostAnalysisResolver {
+            tcx,
+            root_env_def: def_id,
+            body_def: cur_def,
+            owner_path: &cur_path,
+            body,
+            substs,
+            summary,
+            visited_drop_tys: HashSet::new(),
+            instantiated_callees: Vec::new(),
+        };
+        resolver.visit_body(body);
+        if let Some(required_consts) = body.required_consts.as_deref() {
+            for req in required_consts {
+                resolver.resolve_mir_const(req.const_);
             }
-            tcx.mir_for_ctfe(def_id)
         }
-    };
-    let summary = CtfeBodySummary {
-        in_trusted_core,
-        path: owner_path.to_owned(),
-        ..CtfeBodySummary::default()
-    };
-    let mut resolver = CtfePostAnalysisResolver {
-        tcx,
-        owner_def: def_id,
-        owner_path,
-        body,
-        summary,
-        visited_drop_tys: HashSet::new(),
-    };
-    resolver.visit_body(body);
-    if let Some(required_consts) = body.required_consts.as_deref() {
-        for req in required_consts {
-            resolver.resolve_mir_const(req.const_);
+        for local in body.local_decls.iter() {
+            let local_ty = instantiate_ty(tcx, cur_def, substs, local.ty);
+            resolver.scan_const_drop_ty(local_ty);
+        }
+        all_violations.extend(resolver.summary.violations);
+        all_callees.extend(resolver.summary.callees);
+        if depth < INSTANTIATED_SCAN_DEPTH_LIMIT {
+            for (next_key, next_args) in resolver.instantiated_callees {
+                if inst_scans >= INSTANTIATED_SCAN_BUDGET {
+                    break;
+                }
+                if seen_inst.insert((next_key, next_args)) {
+                    inst_scans += 1;
+                    pending.push_back((next_key, Some(next_args), depth + 1));
+                }
+            }
         }
     }
-    for local in body.local_decls.iter() {
-        resolver.scan_const_drop_ty(local.ty);
-    }
-    (resolver.summary.violations, resolver.summary.callees)
+
+    (all_violations, all_callees)
 }
 
 /// The violation for running `did`, a `#[track_caller]` function that is not
@@ -3375,8 +3538,27 @@ fn collect_local_expansions(
 ///
 /// To catch even an empty `proc-macro` crate that exports zero macros, we also
 /// check every loaded `CrateNum` in `tcx.crates(())` whose dependency kind is
-/// `MacrosOnly` and whose loaded artifact is solely a dynamic library. An
-/// unused `--extern pm=...` flag that the crate never references is never
+/// `MacrosOnly`, whose loaded artifact is solely a dynamic library, and whose
+/// crate root has no `module_children`. `rustc`
+/// (`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`) yields only `proc_macro_data`
+/// entries as a proc-macro crate's root children
+/// ([`compiler/rustc_metadata/src/rmeta/decoder.rs` lines 1268-1275](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_metadata/src/rmeta/decoder.rs#L1268-L1275)):
+///
+/// ```text
+/// if let Some(data) = &self.root.proc_macro_data {
+///     // If we are loading as a proc macro, we want to return
+///     // the view of this crate as a proc macro crate.
+///     if id == CRATE_DEF_INDEX {
+///         for child_index in data.macros.decode((self, tcx)) {
+///             yield self.get_mod_child(tcx, child_index);
+///         }
+///     }
+/// ```
+///
+/// so an empty proc-macro crate always has empty `module_children`, whereas a
+/// regular `dylib` loaded via `#[macro_use] #[no_link]` for its declarative
+/// `macro_rules!` exports exposes those macros as children and is not flagged.
+/// An unused `--extern pm=...` flag that the crate never references is never
 /// loaded into `CStore` and does not appear here.
 fn loaded_proc_macro_crates(tcx: TyCtxt<'_>) -> BTreeSet<CrateNum> {
     let mut loaded: BTreeSet<CrateNum> = CStore::from_tcx(tcx)
@@ -3388,7 +3570,11 @@ fn loaded_proc_macro_crates(tcx: TyCtxt<'_>) -> BTreeSet<CrateNum> {
             continue;
         }
         let source = tcx.used_crate_source(cnum);
-        if source.dylib.is_some() && source.rlib.is_none() && source.rmeta.is_none() {
+        if source.dylib.is_some()
+            && source.rlib.is_none()
+            && source.rmeta.is_none()
+            && tcx.module_children(cnum.as_def_id()).is_empty()
+        {
             loaded.insert(cnum);
         }
     }

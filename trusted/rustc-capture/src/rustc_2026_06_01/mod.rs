@@ -2195,7 +2195,7 @@ pub fn check_range_contains(r: &Range<usize>, idx: &usize) -> bool {
                 "dependency `{name}` must compile"
             );
             let artifact = deps.join(match crate_type {
-                "proc-macro" => format!("lib{name}.so"),
+                "proc-macro" | "dylib" => format!("lib{name}.so"),
                 _ => format!("lib{name}.rlib"),
             });
             assert!(artifact.exists(), "missing {}", artifact.display());
@@ -5347,6 +5347,254 @@ pub fn id(ts: TokenStream) -> TokenStream {
             &GuardFixture::extern_arg("pm_with", &pm_with),
         );
         assert_published(&fx, "unused_extern_flag", &outcome);
+
+        // Positive control: a regular `dylib` crate exporting declarative
+        // `macro_rules!` loaded via `#[macro_use] #[no_link]` has
+        // `CrateDepKind::MacrosOnly` and a dylib-only artifact, yet exposes
+        // non-empty `module_children` and must NOT be mistaken for an empty
+        // proc-macro crate.
+        let reg_dylib = fx.build_dep(
+            "reg_dylib",
+            "dylib",
+            "#[macro_export]\nmacro_rules! dylib_one { () => { 1u32 }; }\n",
+            &[],
+        );
+        let outcome = fx.capture(
+            "macro_use_no_link_dylib",
+            "#[macro_use]\n#[no_link]\nextern crate reg_dylib;\npub const X: u32 = dylib_one!();\n",
+            &GuardFixture::extern_arg("reg_dylib", &reg_dylib),
+        );
+        assert_published(&fx, "macro_use_no_link_dylib", &outcome);
+    }
+
+    #[test]
+    fn guard_resolves_multi_hop_generic_ctfe_callees() {
+        let fx = GuardFixture::new("multi_hop_generic_ctfe");
+        let dep_src = r##"#![feature(const_trait_impl, const_destruct)]
+use core::any::TypeId;
+
+pub trait HasConst {
+    const BAD_VAL: u32;
+}
+impl HasConst for u8 {
+    const BAD_VAL: u32 = if false {
+        let _ = TypeId::of::<u8>();
+        0
+    } else {
+        1
+    };
+}
+pub const fn get_c<T: HasConst>() -> u32 {
+    T::BAD_VAL
+}
+
+pub const trait Tr {
+    fn f() -> u32;
+}
+impl const Tr for u8 {
+    #[track_caller]
+    fn f() -> u32 {
+        1
+    }
+}
+pub const fn call_tr<T: [const] Tr>() -> u32 {
+    T::f()
+}
+
+pub const trait CleanTr {
+    fn ok() -> u32;
+}
+impl const CleanTr for u8 {
+    fn ok() -> u32 {
+        7
+    }
+}
+pub const fn call_clean<T: [const] CleanTr>() -> u32 {
+    T::ok()
+}
+
+pub trait RtTr {
+    fn g() -> u32;
+}
+impl RtTr for u8 {
+    #[track_caller]
+    fn g() -> u32 {
+        1
+    }
+}
+pub const fn coerce_fn<T: RtTr>() -> fn() -> u32 {
+    T::g as fn() -> u32
+}
+pub const fn prom_fn_ptr<T: RtTr>() -> &'static fn() -> u32 {
+    &(T::g as fn() -> u32)
+}
+
+pub struct DepDrop;
+impl const Drop for DepDrop {
+    #[track_caller]
+    fn drop(&mut self) {}
+}
+pub struct Wrapper(DepDrop);
+pub const fn make_wrapper() -> Wrapper {
+    Wrapper(DepDrop)
+}
+pub const fn drop_any<T: [const] core::marker::Destruct>(_x: T) {}
+"##;
+        let dep = fx.build_dep("ctfe_dep", "rlib", dep_src, &[]);
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+
+        // Indirect trait fn-pointer coercion via a generic helper inside an
+        // unmonomorphized `const {}`.
+        let outcome = fx.capture(
+            "indirect_coerce",
+            r##"pub fn g<U>() -> fn() -> u32 {
+    const {
+        let _: Option<U> = None;
+        ctfe_dep::coerce_fn::<u8>()
+    }
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "indirect_coerce",
+            &outcome,
+            &[
+                (K::CtfeFnPtrTrackCaller, "RtTr>::g"),
+                (K::CtfeTrackCaller, "RtTr>::g"),
+            ],
+        );
+
+        // Indirect promoted fn-pointer coercion via a generic helper.
+        let outcome = fx.capture(
+            "indirect_promoted",
+            r##"pub fn g<U>() -> &'static fn() -> u32 {
+    const {
+        let _: Option<U> = None;
+        ctfe_dep::prom_fn_ptr::<u8>()
+    }
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "indirect_promoted",
+            &outcome,
+            &[
+                (K::CtfeFnPtrTrackCaller, "RtTr>::g"),
+                (K::CtfeTrackCaller, "RtTr>::g"),
+            ],
+        );
+
+        // Indirect `const trait` call via both dependency helper and a 2-hop
+        // local generic wrapper chain.
+        let outcome = fx.capture(
+            "indirect_trait_call",
+            r##"#![feature(const_trait_impl)]
+const fn hop2<T: [const] ctfe_dep::Tr>() -> u32 {
+    T::f()
+}
+const fn hop1<T: [const] ctfe_dep::Tr>() -> u32 {
+    hop2::<T>()
+}
+pub fn g<U>() -> u32 {
+    const {
+        let _: Option<U> = None;
+        hop1::<u8>()
+    }
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "indirect_trait_call",
+            &outcome,
+            &[(K::CtfeTrackCaller, "Tr>::f")],
+        );
+
+        let outcome = fx.capture(
+            "indirect_dep_trait_call",
+            r##"#![feature(const_trait_impl)]
+pub const fn unused<U>() -> u32 {
+    if false {
+        return ctfe_dep::call_tr::<u8>();
+    }
+    0
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "indirect_dep_trait_call",
+            &outcome,
+            &[(K::CtfeTrackCaller, "Tr>::f")],
+        );
+
+        // Indirect trait associated constant via a generic helper.
+        let outcome = fx.capture(
+            "indirect_assoc_const",
+            r##"pub fn g<U>() -> u32 {
+    const {
+        let _: Option<U> = None;
+        ctfe_dep::get_c::<u8>()
+    }
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "indirect_assoc_const",
+            &outcome,
+            &[(K::CtfeForbiddenIntrinsic, "type_id")],
+        );
+
+        // Indirect `const Drop` via a generic drop helper.
+        let outcome = fx.capture(
+            "indirect_drop_any",
+            r##"#![feature(const_trait_impl, const_destruct)]
+pub fn g<U>() {
+    const {
+        let _: Option<U> = None;
+        ctfe_dep::drop_any(ctfe_dep::make_wrapper());
+    }
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "indirect_drop_any",
+            &outcome,
+            &[(K::CtfeTrackCaller, "DepDrop as")],
+        );
+
+        // Positive control: clean multi-hop generic `const trait` call plus
+        // polymorphic recursion stays bounded and publishes cleanly.
+        let outcome = fx.capture(
+            "clean_multi_hop_and_poly_rec",
+            r##"#![feature(const_trait_impl)]
+pub const fn poly_rec<T>(n: u32) -> u32 {
+    if n == 0 {
+        0
+    } else {
+        poly_rec::<(T, T)>(n - 1)
+    }
+}
+pub fn g<U>() -> u32 {
+    const {
+        let _: Option<U> = None;
+        ctfe_dep::call_clean::<u8>() + poly_rec::<u8>(0)
+    }
+}
+"##,
+            &externs,
+        );
+        assert_published(&fx, "clean_multi_hop_and_poly_rec", &outcome);
     }
 
     #[test]
@@ -5401,6 +5649,20 @@ pub fn id(ts: TokenStream) -> TokenStream {
         assert_eq!(
             derive_unit_id("demo", &strings(&["rustc", "--codegen=metadata=cafebabe"])),
             "demo-cafebabe"
+        );
+        assert!(!should_run_capture_for_args(&strings(&[
+            "rustc",
+            "--crate-type=lib",
+            "-go",
+            "/tmp/out.rs",
+        ])));
+        assert_eq!(
+            derive_unit_id("demo", &strings(&["rustc", "-gC", "metadata=abc123"])),
+            "demo-abc123"
+        );
+        assert_eq!(
+            derive_unit_id("demo", &strings(&["rustc", "-gCmetadata=def456"])),
+            "demo-def456"
         );
 
         // `@args.rsp` response file with `line!()` must be refused and remove
@@ -5549,6 +5811,22 @@ pub fn id(ts: TokenStream) -> TokenStream {
             CtfeGuardConfig::strict(),
         );
         assert_published(&fx, "nonrs_ok", &outcome);
+
+        // Short-option cluster `-gC metadata=...` sets the derived unit ID.
+        let cluster_rs = fx.write("cluster/lib.rs", "pub const ONE: u32 = 1;\n");
+        let args = fx.capture_args(
+            "short_cluster",
+            &cluster_rs.to_string_lossy(),
+            &strings(&["-gC", "metadata=77aa"]),
+        );
+        let outcome = run_capture_with_config(
+            &args,
+            Some(fx.capture_dir()),
+            None,
+            None,
+            CtfeGuardConfig::strict(),
+        );
+        assert_published(&fx, "short_cluster-77aa", &outcome);
 
         // `--print=native-static-libs` continues full compilation in `rustc`
         // and must therefore still run under the guard.
