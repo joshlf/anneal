@@ -22,6 +22,42 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 
 
+def _memory_limit_bytes() -> int | None:
+    """The memory this process may use: physical memory, or a smaller cgroup v2
+    limit on it or on one of its ancestors. `None` where neither can be read."""
+    limits = []
+    try:
+        limits.append(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        with open("/proc/self/cgroup", encoding="utf-8") as handle:
+            group = next((line.strip()[3:] for line in handle if line.startswith("0::")), None)
+        top = Path("/sys/fs/cgroup")
+        node = top / group.lstrip("/") if group is not None else None
+        while node is not None:
+            try:
+                limit = (node / "memory.max").read_text().strip()
+                if limit.isdigit():
+                    limits.append(int(limit))
+            except OSError:
+                pass
+            node = node.parent if node != top and top in node.parents else None
+    except OSError:
+        pass
+    return min(limits) if limits else None
+
+
+def _fixture_pool_workers() -> int:
+    """Fixture children run side by side: one per two usable CPUs and per 3 GiB
+    of usable memory (the `-M3072` budget of a parallel downstream compile), at
+    most four, and never fewer than the two that fit an 8 GiB host."""
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 2
+    memory = _memory_limit_bytes()
+    by_memory = 4 if memory is None else memory // (3 << 30)
+    return max(2, min(4, cpus // 2, by_memory))
+
+
 def self_test(checkout: Path, lean: Path | None) -> int:
     spec = importlib.util.spec_from_file_location("boundary_runner", checkout / "trusted/audit/check_trusted.py")
     runner = importlib.util.module_from_spec(spec)
@@ -29,7 +65,7 @@ def self_test(checkout: Path, lean: Path | None) -> int:
     assert runner.MAX_BYTES == 1024 * 1024 * 1024 and runner.TRUSTED_SOURCE_MAX_BYTES == 64 * 1024 * 1024
     suite = Path(tempfile.mkdtemp(prefix="anneal-trusted-tests-"))
     started, passed, sequence = time.monotonic(), [], 0
-    pool_workers = min(4, max(2, (os.cpu_count() or 2) // 2))
+    pool_workers = _fixture_pool_workers()
     disposable = []
     # Natively compiled tool binaries (`inspector-bin/<Tool>-<key>`) are content-addressed by the
     # staged tool source, `lean` and `leanc`, and each takes a minute or more to build. Group 15
@@ -199,10 +235,12 @@ def self_test(checkout: Path, lean: Path | None) -> int:
         }
         sentinel = suite / "must-not-exist"
         negative_sources["evaluation sentinel"] = header + f'#eval IO.FS.writeFile "{sentinel}" "executed"\n'
-        # The ~27 independent preflight rejections dominate this group (about 7 s each). Fixtures are
-        # created sequentially (`fixture()` is not reentrant); the checks run up to `pool_workers`
-        # at a time (2 on 4-core/8 GiB hosts, up to 4 on larger hosts), each in its own Checker
-        # stage, so the suite stays well inside the 900 s default build timeout.
+        # The ~27 independent preflight rejections dominate this group (about
+        # 7 s each). Fixtures are created sequentially (`fixture()` is not
+        # reentrant); the checks run up to `pool_workers` at a time (two on a
+        # 4-core or 8 GiB host, up to four on larger ones), each in its own
+        # Checker stage, so the suite stays inside the 900 s default build
+        # timeout.
         negative_roots = [(label, fixture(source)) for label, source in negative_sources.items()]
 
         def negative_check(item):
@@ -2395,12 +2433,18 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                 prepared.append((name, edges, out, cmd))
 
             def compile_one(item):
+                # The worker-thread body of `--downstream-jobs`: a checked
+                # direct child that writes to its own log files.
                 name, _edges, _out, cmd = item
-                res = subprocess.run(cmd, cwd=ol.stage, env=compile_env, capture_output=True, text=True,
-                                     timeout=runner.CHILD_TIMEOUT_SECS, check=False)
-                if res.returncode != 0:
+                stem = ol.stage / f"olean-fixture-{name}"
+                observation = runner._run_downstream_compile(
+                    cmd, ol.stage, compile_env, Path(str(stem) + ".stdout"), Path(str(stem) + ".stderr"),
+                    runner.CHILD_TIMEOUT_SECS, "olean-fixture-" + name)
+                if observation["timeout"] or observation["returncode"] != 0:
                     raise AssertionError(
-                        f"olean fixture compile {name} failed ({res.returncode}): {res.stdout}\n{res.stderr}")
+                        f"olean fixture compile {name} failed ({observation}): "
+                        f"{Path(str(stem) + '.stdout').read_text(errors='replace')}\n"
+                        f"{Path(str(stem) + '.stderr').read_text(errors='replace')}")
                 return item
 
             with ThreadPoolExecutor(max_workers=min(pool_workers, len(prepared)) or 1) as compile_pool:
@@ -2415,6 +2459,8 @@ def self_test(checkout: Path, lean: Path | None) -> int:
                     ol.artifacts[name] = [[parts[p] for p in runner.PARTS[:3] if p in parts],
                                           [parts[p] for p in runner.PARTS[3:] if p in parts]]
                     ol.graph[name] = edges
+            # As after every `ol.process`: the stage stays inside its envelope.
+            ol.budget()
 
         ep1_stmt = "(0 : Nat) = 0"
         olean_modules_parallel(ol2, [
@@ -2603,14 +2649,20 @@ def self_test(checkout: Path, lean: Path | None) -> int:
             for case in cases:
                 module, path = forged_modules[case]
                 case_ol.artifacts[module] = [[path], []]
-            if needles is not None:
-                olean_reject(case_ol, names, *needles)
-            else:
-                res = olean_accept(case_ol, names)
-                assert accept_pred(res), (label, res)
+            try:
+                if needles is not None:
+                    olean_reject(case_ol, names, *needles)
+                else:
+                    res = olean_accept(case_ol, names)
+                    assert accept_pred(res), res
+            except (AssertionError, runner.Failure) as error:
+                raise AssertionError(f"replay-guard audit {label!r}: {error}") from error
 
         with ThreadPoolExecutor(max_workers=pool_workers) as ep1_pool:
             list(ep1_pool.map(run_ep1_audit, enumerate(ep1_audits)))
+        # Each audit checked the envelope of its own directory only; this is
+        # the whole stage, as after every sequential audit.
+        ol2.budget()
         runner.make_tree_writable(ol2.stage)
         shutil.rmtree(ol2.stage)
         runner.make_tree_writable(ol2.checkout)
@@ -2727,6 +2779,70 @@ def self_test(checkout: Path, lean: Path | None) -> int:
 
             with patch.object(runner.os, "waitpid", side_effect=echild_once):
                 expect_failure(lambda: sig_checker.process("echild-check", []), 2, "echild-check", "ECHILD")
+            # The kernel's disposition counts, not Python's record of it. C
+            # code can ignore SIGCHLD, or set `SA_NOCLDWAIT` under the default
+            # handler, while `signal.getsignal` still answers `SIG_DFL`: no
+            # child runs then either. Should the disposition change after
+            # that check, the kernel itself discards the status of the child
+            # (no stand-in `waitpid` here) and the run fails on `ECHILD`.
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.signal.argtypes, libc.signal.restype = [ctypes.c_int, ctypes.c_void_p], ctypes.c_void_p
+            libc.sigaction.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+            libc.sigaction.restype = ctypes.c_int
+
+            def c_level_ignore():
+                libc.signal(signal.SIGCHLD, 1)  # `SIG_IGN`
+                return True
+
+            def c_level_nocldwait():
+                if not runner._SIGACTION_KNOWN:
+                    return False
+                flags_at = ctypes.sizeof(ctypes.c_void_p) + 128
+                action = ctypes.create_string_buffer(1024)  # Handler 0: `SIG_DFL`.
+                action[flags_at:flags_at + 4] = runner._SA_NOCLDWAIT.to_bytes(4, sys.byteorder)
+                return libc.sigaction(signal.SIGCHLD, action, None) == 0
+
+            for index, install in enumerate((c_level_ignore, c_level_nocldwait)):
+                try:
+                    if not install():
+                        continue
+                    assert signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+                    expect_failure(lambda: sig_checker.process("sigchld-kernel", []), 2, "sigchld-kernel", "SIGCHLD")
+                    expect_failure(
+                        lambda: runner._run_downstream_compile(
+                            [str(rejecting_path)], sig_checker.stage, sig_checker.environment,
+                            sig_checker.stage / f"sig-kernel-{index}.out",
+                            sig_checker.stage / f"sig-kernel-{index}.err", 10, "sigchld-kernel-ds"),
+                        2, "sigchld-kernel-ds", "SIGCHLD")
+                    with patch.object(runner, "_ensure_sigchld_default", lambda phase: None):
+                        expect_failure(lambda: sig_checker.process("echild-kernel", []), 2, "echild-kernel", "ECHILD")
+                finally:
+                    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+                assert runner._kernel_sigchld_problem() is None
+            # The time limit of a direct child, with no stand-in for the wait
+            # loop that enforces it: the child is killed and reaped, and
+            # neither entry point takes its silence for success.
+            hung_pids = sig_checker.stage / "hung.pids"
+            hung = qdir / "hung-child"
+            hung.write_text(f"#!/bin/sh\necho $$ >> {hung_pids}\nexec sleep 600\n")
+            hung.chmod(0o700)
+            hung_started = time.monotonic()
+            expect_failure(lambda: sig_checker.process("hung-check", [], executable=hung, timeout=1),
+                           2, "hung-check", "exceeded 1 seconds")
+            observation = runner._run_downstream_compile(
+                [str(hung)], sig_checker.stage, sig_checker.environment,
+                sig_checker.stage / "hung.out", sig_checker.stage / "hung.err", 1, "hung-ds")
+            assert observation["timeout"] is True and observation["returncode"] is None, observation
+            assert time.monotonic() - hung_started < 60, time.monotonic() - hung_started
+            hung_children = [int(pid) for pid in hung_pids.read_text().split()]
+            assert len(hung_children) == 2, hung_children
+            for pid in hung_children:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    continue
+                raise AssertionError(f"timed-out child {pid} was not killed and reaped")
         else:
             # No `/proc` and `prctl`: checkers cannot be contained, so the quorum accepts nothing.
             assert code == 1 and report["accepted"] is False, (code, report, stderr)

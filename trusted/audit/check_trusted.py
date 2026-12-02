@@ -192,15 +192,76 @@ def resolve_downstream_jobs(value, fast: bool) -> int:
     return value
 
 
-def _ensure_sigchld_default(phase: str) -> None:
-    """Refuse to run children when SIGCHLD is ignored or handled outside SIG_DFL.
+# `SA_NOCLDWAIT`, and whether `struct sigaction` is laid out the way glibc
+# and musl lay it out on 64-bit x86 and Arm Linux: the handler, a 1024-bit
+# mask, the `int` flags, the restorer.
+_SA_NOCLDWAIT = 0x2
+_SIGACTION_KNOWN = (sys.platform.startswith("linux") and sys.maxsize > 2 ** 32
+                    and os.uname().machine in ("x86_64", "aarch64"))
 
-    Under `SIG_IGN` or an asynchronous `SIGCHLD` reaper, `waitpid` can get `ECHILD`
-    and `subprocess` reports a failing Lean or rejecting auditor as exit code 0.
+
+def _kernel_sigchld_problem() -> str | None:
+    """How the kernel's SIGCHLD disposition differs from the plain default,
+    or `None` when it does not (or cannot be read).
+
+    `signal.getsignal` only knows what Python installed or found at start-up.
+    C code (an extension module, `ctypes`) can ignore SIGCHLD, handle it, or
+    set `SA_NOCLDWAIT` without Python noticing, and the kernel then discards
+    child exit statuses all the same. `/proc` shows an ignored or handled
+    signal; `sigaction(2)` also shows the flags, where the layout of its
+    result is known.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    ignored = caught = False
+    try:
+        with open("/proc/thread-self/status", "rb") as handle:
+            fields = dict(line.split(b":", 1) for line in handle.read().splitlines() if b":" in line)
+        bit = 1 << (signal.SIGCHLD - 1)
+        ignored, caught = bool(int(fields[b"SigIgn"], 16) & bit), bool(int(fields[b"SigCgt"], 16) & bit)
+    except (OSError, KeyError, ValueError):
+        pass
+    flags = 0
+    if _SIGACTION_KNOWN:
+        try:
+            import ctypes
+            sigaction = ctypes.CDLL(None, use_errno=True).sigaction
+            sigaction.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+            sigaction.restype = ctypes.c_int
+            # 152 bytes are written; the rest is slack for an unknown libc.
+            old = ctypes.create_string_buffer(1024)
+            if sigaction(signal.SIGCHLD, None, old) == 0:
+                pointer = ctypes.sizeof(ctypes.c_void_p)
+                handler = int.from_bytes(old.raw[:pointer], sys.byteorder)
+                flags = int.from_bytes(old.raw[pointer + 128:pointer + 132], sys.byteorder)
+                ignored, caught = ignored or handler == 1, caught or handler > 1
+        except Exception:  # No `sigaction` in this libc, or no usable `ctypes`.
+            pass
+    if ignored:
+        return "ignored"
+    if caught:
+        return "handled"
+    if flags & _SA_NOCLDWAIT:
+        return "set to SA_NOCLDWAIT"
+    return None
+
+
+def _ensure_sigchld_default(phase: str) -> None:
+    """Refuse to run children unless SIGCHLD has the plain default disposition,
+    in Python's view and in the kernel's.
+
+    Under `SIG_IGN`, `SA_NOCLDWAIT`, or an asynchronous `SIGCHLD` reaper,
+    `waitpid` can get `ECHILD`, and `subprocess` then reports a failing Lean
+    or a rejecting auditor as exit code 0.
     """
     sigchld = getattr(signal, "SIGCHLD", None)
-    if sigchld is not None and signal.getsignal(sigchld) != signal.SIG_DFL:
+    if sigchld is None:
+        return
+    if signal.getsignal(sigchld) != signal.SIG_DFL:
         raise Failure(2, phase, "cannot observe child exit status while SIGCHLD is not SIG_DFL")
+    problem = _kernel_sigchld_problem()
+    if problem is not None:
+        raise Failure(2, phase, f"cannot observe child exit status while SIGCHLD is {problem} in the kernel")
 
 
 def _run_checked_subprocess(command: list[str], *, cwd: Path, env: dict, stdout, stderr,

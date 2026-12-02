@@ -47,6 +47,7 @@ import math
 import os
 import re
 import secrets
+import select
 import selectors
 import shutil
 import signal
@@ -54,6 +55,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -1159,7 +1161,8 @@ def main():
     try:
         spec = json.loads(body)
         # An ignored SIGCHLD survives `exec`. The kernel then discards the exit
-        # status of every child, and `Popen.wait` reports the checker as exit 0.
+        # status of every child, the checker's included. Resetting it here
+        # also clears `SA_NOCLDWAIT`.
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         prctl = ctypes.CDLL(None, use_errno=True).prctl
         prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
@@ -1186,16 +1189,32 @@ def main():
         os.close(out_fd)
         os.close(err_fd)
         os.close(bin_fd)
-    child_reaped = False
-    try:
-        code = child.wait(timeout=spec["timeout"])
-        child_reaped = True
-        if code < 0:
-            report["signal"] = -code
-        else:
-            report["exit_code"] = code
-    except subprocess.TimeoutExpired:
-        report["timed_out"] = True
+    # The checker is reaped with `waitpid` itself. `Popen.wait` reads a lost
+    # exit status (`ECHILD`) as exit code 0, which is how a checker accepts.
+    child_reaped, deadline, delay = False, time.monotonic() + spec["timeout"], 0.0005
+    while True:
+        try:
+            pid, status = os.waitpid(child.pid, os.WNOHANG)
+        except ChildProcessError:
+            # Reaped elsewhere: its PID is no longer this checker's to signal.
+            child_reaped = True
+            child.returncode = -1
+            report["error"] = "status_discarded"
+            break
+        if pid != 0:
+            child_reaped = True
+            code = child.returncode = os.waitstatus_to_exitcode(status)
+            if code < 0:
+                report["signal"] = -code
+            else:
+                report["exit_code"] = code
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            report["timed_out"] = True
+            break
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.05)
     report["killed_processes"], report["leftover_processes"] = sweep(
         os.getpid(), None if child_reaped else child.pid, spec["sweep"])
     return emit()
@@ -1274,6 +1293,38 @@ def _kill_process_tree(root_pid: int, rounds: int = 500) -> None:
         os.kill(root_pid, signal.SIGKILL)
 
 
+def _kill_pinned(pid: int, pidfd: int | None, pidfd_send) -> bool:
+    """SIGKILL the process `pid`, through `pidfd` where one pins it; whether
+    a signal was sent.
+
+    A process that exited is never signalled by its number, which may name
+    another process by then. A descriptor that cannot signal (under a seccomp
+    filter, say) still shows whether its process exited: until it has, that
+    number is this process and no other.
+    """
+    if pidfd is None:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+            return True
+        return False
+    try:
+        pidfd_send(pidfd, signal.SIGKILL)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    try:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        if poller.poll(0):
+            return False
+        os.kill(pid, signal.SIGKILL)
+        return True
+    except (OSError, AttributeError):  # `AttributeError`: no `select.poll`.
+        return False
+
+
 def _kill_by_cwd(work_dir: str) -> int:
     """Best effort after a supervisor died: kill processes with a thread still
     running in (or under) the checker's private working directory. A checker
@@ -1287,20 +1338,24 @@ def _kill_by_cwd(work_dir: str) -> int:
     for pid, info in _proc_table().items():
         if pid in (os.getpid(), 1) or info[0] == "Z":
             continue
-        # Pin the process instance before inspecting its threads so PID reuse
-        # between `readlink` and signalling cannot kill an unrelated process.
+        # Pin the process before anything is read about it. Whatever the
+        # number `pid` names by the time a working directory matches, the
+        # signal goes to the process pinned here or to none.
         pidfd = None
         if pidfd_open is not None and pidfd_send is not None:
             try:
                 pidfd = pidfd_open(pid)
-            except ProcessLookupError:
-                continue
             except OSError as error:
-                if error.errno not in (errno.ENOSYS, errno.EPERM, errno.EACCES, errno.EMFILE, errno.ENFILE):
+                # Gone, or the number now names a thread of another process.
+                if error.errno in (errno.ESRCH, errno.EINVAL):
                     continue
+                # No descriptor to be had (a kernel before 5.3, a seccomp
+                # filter, the descriptor limit). The process is signalled by
+                # number below, where a PID reused between the `readlink` and
+                # the signal cannot be excluded.
         try:
-            # Thread by thread: a thread-group leader that exited has no `cwd` of
-            # its own while the other threads of the process run on.
+            # Thread by thread: a thread-group leader that exited has no `cwd`
+            # of its own while the other threads of the process run on.
             try:
                 tasks = os.listdir(f"/proc/{pid}/task")
             except OSError:
@@ -1311,12 +1366,7 @@ def _kill_by_cwd(work_dir: str) -> int:
                 except OSError:
                     continue
                 if cwd == work_dir or cwd.startswith(prefix) or cwd == deleted:
-                    with contextlib.suppress(OSError):
-                        if pidfd is not None:
-                            pidfd_send(pidfd, signal.SIGKILL)
-                        else:
-                            os.kill(pid, signal.SIGKILL)
-                        killed += 1
+                    killed += _kill_pinned(pid, pidfd, pidfd_send)
                     break
         finally:
             if pidfd is not None:
@@ -1513,6 +1563,13 @@ def _run_supervised(binary_fd: int, args: list[str], work_dir: str, timeout_sec:
         if report["error"] == "checker_supervision_unavailable":
             result["errors"].append("checker_supervision_unavailable")
             return result
+        if report["error"] == "status_discarded":
+            # The supervisor lost its checker's exit status: whatever reaped
+            # the checker was not the supervisor, so nothing it reports about
+            # that process tree is relied on.
+            _kill_by_cwd(work_dir)
+            result["errors"].append("checker_supervisor_failed:checker_status_discarded")
+            return result
         if report["error"] is not None:
             result["errors"].append("checker_" + report["error"][:200])
             return result
@@ -1584,8 +1641,9 @@ def _open_dir_removable(name: str, dir_fd: int | None = None) -> int | None:
     return fd
 
 
-def _empty_directory(fd: int) -> None:
+def _empty_directory(fd: int) -> bool:
     """Remove everything below the directory open as `fd`, and close `fd`.
+    Whether the traversal ran to its end.
 
     Every step is relative to a descriptor: `unlink` and `rmdir` never follow a
     symlink and no path grows towards `PATH_MAX`. Only the directory being
@@ -1593,7 +1651,8 @@ def _empty_directory(fd: int) -> None:
     well; the way back up is `..`, accepted only when it is the directory the
     traversal came down from.
     """
-    # Per level above `fd`: (identity of that directory, name of the way down, names left in it).
+    # Per level above `fd`: (identity of that directory, name of the way down,
+    # names left in it).
     trail: list[tuple[tuple[int, int], str, list[str]]] = []
     try:
         here = os.fstat(fd)
@@ -1628,13 +1687,15 @@ def _empty_directory(fd: int) -> None:
                 os.close(child)
                 up = os.fstat(fd)
                 if (up.st_dev, up.st_ino) != here_id:
-                    return  # The tree was rearranged under the traversal: nothing else is touched.
+                    # The tree was rearranged under the traversal: nothing is
+                    # touched from wherever `..` now leads.
+                    return False
                 with contextlib.suppress(OSError):
                     os.rmdir(name, dir_fd=fd)
             else:
-                return
+                return True
     except OSError:
-        return
+        return False
     finally:
         with contextlib.suppress(OSError):
             os.close(fd)
@@ -1645,6 +1706,9 @@ _SUPPORTS_DIR_FD_CLEANUP = (
     and os.listdir in os.supports_fd
     and hasattr(os, "O_PATH")
 )
+# Traversals of one tree before cleanup gives up on it. A second one is only
+# ever needed for a tree that a process still alive rearranges or refills.
+_CLEANUP_PASSES = 4
 
 
 def _remove_tree(root: str) -> None:
@@ -1660,32 +1724,83 @@ def _remove_tree(root: str) -> None:
             os.unlink(root)
         return
     if _SUPPORTS_DIR_FD_CLEANUP and os.path.isdir("/proc/self/fd"):
-        root_fd = _open_dir_removable(root)
-        if root_fd is not None:
+        # Descriptor-relative only. A path-based `chmod` or `rmtree` would
+        # follow whatever a checker swapped in, so there is no falling back
+        # to one: a traversal that was cut short starts over from `root`.
+        for _ in range(_CLEANUP_PASSES):
+            root_fd = _open_dir_removable(root)
+            if root_fd is None:
+                # Not (or no longer) a directory that can be opened. A symlink
+                # or other non-directory in its place is unlinked unfollowed.
+                try:
+                    if not stat.S_ISDIR(os.lstat(root).st_mode):
+                        with contextlib.suppress(OSError):
+                            os.unlink(root)
+                except OSError:
+                    pass
+                return
             _empty_directory(root_fd)
             with contextlib.suppress(OSError):
                 os.rmdir(root)
-            return
-        # `root` could not be opened as a non-symlink directory: if a symlink
-        # or non-directory was swapped into its place, unlink it without
-        # following; never fall back to path-based chmod/rmtree.
-        try:
-            if not stat.S_ISDIR(os.lstat(root).st_mode):
-                with contextlib.suppress(OSError):
-                    os.unlink(root)
-        except OSError:
-            pass
+            if not os.path.lexists(root):
+                return
         return
     _make_removable(root)
     shutil.rmtree(root, ignore_errors=True)
 
 
+# `SA_NOCLDWAIT`, and whether `struct sigaction` is laid out the way glibc
+# and musl lay it out on 64-bit x86 and Arm Linux: the handler, a 1024-bit
+# mask, the `int` flags, the restorer.
+_SA_NOCLDWAIT = 0x2
+_SIGACTION_KNOWN = (sys.platform.startswith("linux") and sys.maxsize > 2 ** 32
+                    and os.uname().machine in ("x86_64", "aarch64"))
+
+
+def _kernel_sigchld() -> tuple[int, int] | None:
+    """`(handler, flags)` of SIGCHLD as `sigaction(2)` reports them (handler
+    0 is `SIG_DFL`, 1 is `SIG_IGN`), or `None` where that cannot be asked."""
+    if not _SIGACTION_KNOWN:
+        return None
+    try:
+        import ctypes
+        sigaction = ctypes.CDLL(None, use_errno=True).sigaction
+        sigaction.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+        sigaction.restype = ctypes.c_int
+        # 152 bytes are written; the rest is slack for an unknown libc.
+        old = ctypes.create_string_buffer(1024)
+        if sigaction(signal.SIGCHLD, None, old) != 0:
+            return None
+        pointer = ctypes.sizeof(ctypes.c_void_p)
+        handler = int.from_bytes(old.raw[:pointer], sys.byteorder)
+        flags = int.from_bytes(old.raw[pointer + 128:pointer + 132], sys.byteorder)
+        return handler, flags
+    except Exception:  # No `sigaction` in this libc, or no usable `ctypes`.
+        return None
+
+
+def _proc_sigchld() -> tuple[bool, bool] | None:
+    """`(ignored, caught)` for SIGCHLD from the `SigIgn` and `SigCgt` masks
+    of this thread's `/proc` status, or `None` where they cannot be read."""
+    try:
+        with open("/proc/thread-self/status", "rb") as handle:
+            fields = dict(line.split(b":", 1) for line in handle.read().splitlines() if b":" in line)
+        bit = 1 << (signal.SIGCHLD - 1)
+        return bool(int(fields[b"SigIgn"], 16) & bit), bool(int(fields[b"SigCgt"], 16) & bit)
+    except (OSError, KeyError, ValueError):
+        return None
+
+
 def _sigchld_problem() -> str | None:
     """Reason this process cannot reliably observe child exit statuses, or `None`.
 
-    An ignored SIGCHLD causes the kernel to discard child exit statuses; a
-    non-default handler (including a C-level handler reported as `None`) may
-    reap children asynchronously before `waitpid` observes them.
+    An ignored SIGCHLD, and `SA_NOCLDWAIT` under any handler, make the kernel
+    discard child exit statuses; a handler may reap children before `waitpid`
+    observes them. `signal.getsignal` only knows what Python installed or
+    found at start-up, so the kernel is asked as well: C code (an extension
+    module, `ctypes`) changes the disposition without Python noticing. On
+    Linux a disposition that cannot be read, or on which `/proc` and
+    `sigaction(2)` disagree, counts as a problem too.
     """
     sigchld = getattr(signal, "SIGCHLD", None)
     if sigchld is None:
@@ -1695,6 +1810,24 @@ def _sigchld_problem() -> str | None:
         return "sigchld_ignored"
     if handler != signal.SIG_DFL:
         return "sigchld_not_default"
+    if not sys.platform.startswith("linux"):
+        return None
+    masks = _proc_sigchld()
+    if masks is None:
+        return "sigchld_unverifiable"
+    ignored, caught = masks
+    flags = 0
+    if _SIGACTION_KNOWN:
+        action = _kernel_sigchld()
+        if action is None or (action[0] == 1) != ignored or (action[0] > 1) != caught:
+            return "sigchld_unverifiable"
+        flags = action[1]
+    if ignored:
+        return "sigchld_ignored"
+    if caught:
+        return "sigchld_not_default"
+    if flags & _SA_NOCLDWAIT:
+        return "sigchld_nocldwait"
     return None
 
 
@@ -1824,6 +1957,10 @@ def _positive_finite(value, name: str) -> float:
     return float(value)
 
 
+# Held while checkers of one quorum can be alive (see `run_quorum`).
+_QUORUM_LOCK = threading.Lock()
+
+
 def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool = False,
                timeout_sec=DEFAULT_TIMEOUT_SEC, permitted_axioms=DEFAULT_PERMITTED_AXIOMS,
                supervisor_grace_sec=DEFAULT_SUPERVISOR_GRACE_SEC) -> dict:
@@ -1934,14 +2071,19 @@ def run_quorum(export_path, checkers, *, required_kinds=None, allow_unsafe: bool
         #    alive; without that guarantee no checker is started. If a checker
         #    leaves an uncontained descendant behind (or exits abnormally), the
         #    process stays non-dumpable rather than exposing itself on return.
+        #    That attribute is the whole process's, so quorums of several
+        #    threads take turns: one that finished would otherwise make the
+        #    process dumpable again under the checkers of one still running.
+        stack.enter_context(_QUORUM_LOCK)
         maybe_uncontained = False
-        # An ignored SIGCHLD (inherited across `exec`) or a non-default SIGCHLD
-        # handler can make children vanish before `waitpid` observes them:
-        # `subprocess` would then report exit code 0, and a supervisor's PID
-        # could be reused while it is still believed to be alive. The supervisor
-        # restores the default for itself; this process refuses to run a checker
-        # unless SIGCHLD is SIG_DFL (and reaps via direct `os.waitpid` so even
-        # `SA_NOCLDWAIT` fails closed on `ECHILD`).
+        # An ignored SIGCHLD (inherited across `exec`), `SA_NOCLDWAIT`, or a
+        # SIGCHLD handler can make children vanish before `waitpid` observes
+        # them: `subprocess` would then report exit code 0, and a supervisor's
+        # PID could be reused while it is still believed to be alive. The
+        # supervisor restores the default for itself; this process refuses to
+        # run a checker unless the kernel holds the plain default disposition
+        # (`_sigchld_problem`). Should that change while a checker runs, the
+        # direct `os.waitpid` fails closed on `ECHILD`.
         sigchld_issue = _sigchld_problem()
         if sigchld_issue is not None:
             errors.append(f"checker_supervision_unavailable:{sigchld_issue}")
@@ -3035,6 +3177,26 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
     t.check(report["accepted"] and dumpable_before is not None and _dumpable() == dumpable_before,
             "checkers cannot read the quorum process through /proc", (report["checkers"], dumpable_before, _dumpable()))
 
+    # Nor through another thread's quorum: `dumpable` is the whole process's.
+    # A quorum that started first and finishes first would restore it under
+    # the checker of a later one that found the process non-dumpable already
+    # (and so restores nothing), unless the two take turns.
+    if dumpable_before == 1:
+        slow_spy = f"sleep 1\nif cat /proc/{os.getpid()}/environ > /dev/null 2>&1; then exit 9; fi\nexit 0\n"
+        turns = {"first": roster(ron="sleep 0.3\nexit 0\n"), "later": roster(ron=slow_spy)}
+        concurrent: dict[str, dict] = {}
+        threads = [threading.Thread(target=lambda name=name: concurrent.update({name: run(turns[name])}))
+                   for name in turns]
+        threads[0].start()
+        time.sleep(0.1)
+        threads[1].start()
+        for thread in threads:
+            thread.join()
+        t.check(set(concurrent) == set(turns) and all(r["accepted"] for r in concurrent.values())
+                and _dumpable() == 1,
+                "a quorum that finished does not expose the process to another thread's checkers",
+                ({name: r["checkers"] for name, r in concurrent.items()}, _dumpable()))
+
     # Containment: a daemon in its own session is killed and reaped.
     pid_file = os.path.join(scratch, "daemon.pid")
     daemon = ("import os, sys, time\n"
@@ -3311,6 +3473,100 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
             "ECHILD during supervisor wait fails closed without signalling the PID",
             (echild_signalled, report["checkers"]))
 
+    # The kernel's disposition counts, not what Python remembers of it. C code
+    # that ignores SIGCHLD, or that sets `SA_NOCLDWAIT` under the default
+    # handler, leaves `signal.getsignal` at `SIG_DFL`: no checker runs then
+    # either, and `signal.signal(SIGCHLD, SIG_DFL)` (the command line, the
+    # supervisor) clears both.
+    import ctypes
+    import io
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.signal.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    libc.signal.restype = ctypes.c_void_p
+    libc.sigaction.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    libc.sigaction.restype = ctypes.c_int
+
+    def c_level_ignore() -> bool:
+        libc.signal(signal.SIGCHLD, 1)  # `SIG_IGN`
+        return True
+
+    def c_level_nocldwait() -> bool:
+        if not _SIGACTION_KNOWN:
+            return False
+        flags_at = ctypes.sizeof(ctypes.c_void_p) + 128
+        action = ctypes.create_string_buffer(1024)  # Handler 0: `SIG_DFL`.
+        action[flags_at:flags_at + 4] = _SA_NOCLDWAIT.to_bytes(4, sys.byteorder)
+        return libc.sigaction(signal.SIGCHLD, action, None) == 0
+
+    for label, install, reason in (("ignored", c_level_ignore, "sigchld_ignored"),
+                                   ("SA_NOCLDWAIT", c_level_nocldwait, "sigchld_nocldwait")):
+        try:
+            installed = install()
+            python_view = signal.getsignal(signal.SIGCHLD)
+            report = run(rejecting) if installed else None
+        finally:
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        if installed:
+            t.check(python_view == signal.SIG_DFL and not report["accepted"] and report["checkersRun"] == 0
+                    and report["errors"] == [f"checker_supervision_unavailable:{reason}"]
+                    and _sigchld_problem() is None,
+                    f"no checker runs while C code has SIGCHLD {label}", (python_view, report, _sigchld_problem()))
+        captured = io.StringIO()
+        try:
+            installed = install()
+            with contextlib.redirect_stdout(captured):
+                exit_code = main(["--quorum-check", sigchld_request])
+        finally:
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        try:
+            by_name = {c["name"]: c for c in json.loads(captured.getvalue())["checkers"]}
+        except (ValueError, KeyError, TypeError):
+            by_name = {}
+        if installed:
+            t.check(exit_code == 1 and set(by_name) == {"ron", "leche", "lean"}
+                    and by_name["leche"]["exitCode"] == 1 and not by_name["leche"]["accepted"]
+                    and by_name["ron"]["accepted"] and by_name["lean"]["accepted"],
+                    f"command line reads the real exit status after C code had SIGCHLD {label}",
+                    (exit_code, captured.getvalue()[-800:]))
+
+    # A disposition that changes after the check (another thread, C code)
+    # makes the kernel itself discard the supervisor's status. Nothing is
+    # accepted, and the PID that may be someone else's is not signalled.
+    real_problem, discarded_signalled = _sigchld_problem, []
+    globals().update(_sigchld_problem=lambda: None,
+                     _kill_process_tree=lambda pid, rounds=500: discarded_signalled.append(pid))
+    try:
+        c_level_ignore()
+        report = run(roster())
+    finally:
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        globals().update(_sigchld_problem=real_problem, _kill_process_tree=real_kill_tree)
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(not report["accepted"] and discarded_signalled == [] and report["checkersRun"] == 1
+            and by_name["ron"]["errors"] == ["checker_supervisor_failed:child_status_discarded"]
+            and by_name["lean"]["errors"] == ["quorum_aborted_uncontained_checker:ron"],
+            "a status the kernel discarded mid-run fails closed without signalling the PID",
+            (discarded_signalled, report["checkers"]))
+
+    # A supervisor that loses its checker's exit status says so. It never
+    # reports exit code 0, which is what an accepting checker looks like. Here
+    # the line that restores its default disposition ignores SIGCHLD instead.
+    real_supervisor = _SUPERVISOR_SOURCE
+    deaf_supervisor = real_supervisor.replace("signal.signal(signal.SIGCHLD, signal.SIG_DFL)",
+                                              "signal.signal(signal.SIGCHLD, signal.SIG_IGN)")
+    globals().update(_SUPERVISOR_SOURCE=deaf_supervisor)
+    try:
+        report = run(roster())
+    finally:
+        globals().update(_SUPERVISOR_SOURCE=real_supervisor)
+    by_name = {c["name"]: c for c in report["checkers"]}
+    t.check(deaf_supervisor != real_supervisor and not report["accepted"] and report["checkersRun"] == 1
+            and by_name["ron"]["exitCode"] is None
+            and by_name["ron"]["errors"] == ["checker_supervisor_failed:checker_status_discarded"]
+            and by_name["lean"]["errors"] == ["quorum_aborted_uncontained_checker:ron"],
+            "a supervisor that lost its checker's exit status never reports exit code 0",
+            report["checkers"])
+
     # Cleanup holds one descriptor, not one per level: a tree deeper than
     # `RLIMIT_NOFILE` (with a `chmod 0000` leaf) is removed as well.
     import resource
@@ -3339,7 +3595,8 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
     # On Linux (`dir_fd` + `O_PATH` + `/proc/self/fd`), `_remove_tree` never
     # falls back to path-based `_make_removable` or `shutil.rmtree` when
     # `_empty_directory` aborts on a rearranged tree or when `root` is swapped
-    # for a symlink mid-cleanup.
+    # for a symlink mid-cleanup. A traversal that was cut short starts over
+    # from the root instead, so the rest of the tree is not left behind.
     fallback_calls: list[str] = []
     real_make_rem, real_rmtree = _make_removable, shutil.rmtree
     rearranged = os.path.join(scratch, "rearranged-root")
@@ -3378,11 +3635,76 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
         os.listdir = real_listdir
         globals().update(_make_removable=real_make_rem)
         shutil.rmtree = real_rmtree
-    t.check(moved_once and fallback_calls == [] and os.path.isdir(moved_sub) and os.path.exists(keep_file),
-            "rearranged tree stops cleanup without falling back to path-based chmod/rmtree",
-            (moved_once, fallback_calls, os.path.isdir(moved_sub), os.path.exists(keep_file)))
-    _remove_tree(rearranged)
+    t.check(moved_once and fallback_calls == [] and os.path.isdir(moved_sub)
+            and not os.path.lexists(rearranged),
+            "rearranged tree is removed by a second descriptor-relative pass, never a path-based one",
+            (moved_once, fallback_calls, os.path.isdir(moved_sub), os.path.lexists(rearranged)))
     _remove_tree(moved_parent)
+
+    # A tree that is rearranged under every traversal is given up on after
+    # `_CLEANUP_PASSES` of them, again without a path-based step.
+    restless = os.path.join(scratch, "restless-root")
+    restless_out = os.path.join(scratch, "restless-out")
+    os.makedirs(os.path.join(restless, "sub"))
+    os.mkdir(restless_out)
+    restless_id = (os.lstat(restless).st_dev, os.lstat(restless).st_ino)
+    passes = 0
+
+    def always_move(target):
+        nonlocal passes
+        if isinstance(target, int):
+            st = os.fstat(target)
+            if (st.st_dev, st.st_ino) == restless_id:
+                passes += 1
+            elif os.path.isdir(os.path.join(restless, "sub")):
+                os.rename(os.path.join(restless, "sub"), os.path.join(restless_out, f"sub-{passes}"))
+                os.mkdir(os.path.join(restless, "sub"))
+        return real_listdir(target)
+
+    os.listdir = always_move
+    globals().update(_make_removable=lambda p: fallback_calls.append(f"make_removable:{p}"))
+    shutil.rmtree = lambda p, *a, **kw: fallback_calls.append(f"rmtree:{p}")
+    try:
+        _remove_tree(restless)
+    finally:
+        os.listdir = real_listdir
+        globals().update(_make_removable=real_make_rem)
+        shutil.rmtree = real_rmtree
+    t.check(passes == _CLEANUP_PASSES and fallback_calls == [] and os.path.isdir(restless)
+            and sorted(real_listdir(restless_out)) == [f"sub-{n}" for n in range(1, _CLEANUP_PASSES + 1)],
+            "a tree rearranged under every pass is given up on after a bounded number of them",
+            (passes, fallback_calls, real_listdir(restless_out)))
+    _remove_tree(restless)
+    _remove_tree(restless_out)
+
+    # Whatever a checker can leave behind goes without a path-based step and
+    # without leaking a descriptor: FIFOs and sockets are unlinked, never
+    # opened; symlinks are never followed; non-empty read-only and
+    # `chmod 0000` directories are emptied.
+    litter = os.path.join(scratch, "litter")
+    os.makedirs(os.path.join(litter, "read-only", "locked"))
+    for special in (os.path.join(litter, "fifo"), os.path.join(litter, "read-only", "locked", "fifo")):
+        os.mkfifo(special)
+    os.mknod(os.path.join(litter, "read-only", "socket"), stat.S_IFSOCK | 0o600)
+    os.symlink(victim, os.path.join(litter, "read-only", "to-victim"))
+    os.symlink(os.path.join(scratch, "nowhere"), os.path.join(litter, "dangling"))
+    with open(os.path.join(litter, "read-only", "locked", "file"), "w", encoding="utf-8") as handle:
+        handle.write("x\n")
+    os.chmod(os.path.join(litter, "read-only", "locked"), 0)
+    os.chmod(os.path.join(litter, "read-only"), 0o555)
+    os.chmod(litter, 0o555)
+    open_descriptors = len(real_listdir("/proc/self/fd"))
+    globals().update(_make_removable=lambda p: fallback_calls.append(f"make_removable:{p}"))
+    shutil.rmtree = lambda p, *a, **kw: fallback_calls.append(f"rmtree:{p}")
+    try:
+        _remove_tree(litter)
+    finally:
+        globals().update(_make_removable=real_make_rem)
+        shutil.rmtree = real_rmtree
+    leaked_descriptors = len(real_listdir("/proc/self/fd")) - open_descriptors
+    t.check(not os.path.lexists(litter) and fallback_calls == [] and leaked_descriptors == 0 and victim_intact(),
+            "FIFOs, sockets, symlinks, read-only and chmod-0000 directories are removed without a leak",
+            (os.path.lexists(litter), fallback_calls, leaked_descriptors, victim_intact()))
 
     swap_root = os.path.join(scratch, "swap-root")
     swap_victim = os.path.join(scratch, "swap-victim")
@@ -3416,28 +3738,91 @@ def _self_test_quorum(t: _SelfTest, scratch: str) -> None:
             (os.path.lexists(swap_root), swap_fallback, oct(victim_mode)))
     _remove_tree(swap_victim)
 
-    # `_kill_by_cwd` skips true zombies and pins candidates with `pidfd_open`
-    # before inspecting their threads, so a process whose PID was reused after
-    # `pidfd_open` is never signalled via `os.kill`.
+    # `_kill_by_cwd` skips true zombies and pins each candidate with
+    # `pidfd_open` before it reads anything about it. The signal goes through
+    # that descriptor; a process is signalled by its number only where no
+    # descriptor is to be had, or where the descriptor cannot signal but still
+    # shows its process alive. A process that exited is never signalled by
+    # number, and no descriptor is leaked.
     if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
         cwd_dir = os.path.join(scratch, "cwd-pidfd")
         os.mkdir(cwd_dir)
-        sleeper = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"],
-                                   cwd=cwd_dir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)
-        os_kill_calls: list[int] = []
-        real_os_kill = os.kill
-        os.kill = lambda pid, sig: os_kill_calls.append(pid)
-        try:
-            killed_count = _kill_by_cwd(cwd_dir)
-        finally:
-            os.kill = real_os_kill
-            if sleeper.poll() is None:
-                sleeper.kill()
-            sleeper.wait()
-        t.check(killed_count >= 1 and os_kill_calls == [] and sleeper.returncode == -signal.SIGKILL,
-                "_kill_by_cwd signals through pinned pidfd instead of raw os.kill",
-                (killed_count, os_kill_calls, sleeper.returncode))
+        real_pidfd_open, real_pidfd_send, real_os_kill = os.pidfd_open, signal.pidfd_send_signal, os.kill
+
+        def sweep_stray(pidfd_open=None, pidfd_send=None):
+            """`_kill_by_cwd` against one process waiting in `cwd_dir`: `(its
+            count, PIDs signalled by number, descriptors leaked, the
+            process)`."""
+            stray = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"],
+                                     cwd=cwd_dir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+            by_number: list[int] = []
+
+            def counting_kill(pid, sig):
+                by_number.append(pid)
+                real_os_kill(pid, sig)
+
+            os.kill = counting_kill
+            if pidfd_open is not None:
+                os.pidfd_open = pidfd_open
+            if pidfd_send is not None:
+                signal.pidfd_send_signal = lambda fd, sig: pidfd_send(stray, fd, sig)
+            open_descriptors = len(os.listdir("/proc/self/fd"))
+            try:
+                count = _kill_by_cwd(cwd_dir)
+                leaked = len(os.listdir("/proc/self/fd")) - open_descriptors
+            finally:
+                os.kill, os.pidfd_open, signal.pidfd_send_signal = real_os_kill, real_pidfd_open, real_pidfd_send
+            return count, by_number, leaked, stray
+
+        def ended(stray):
+            """How a signalled `stray` ended; `None` (and killed here) if it did not."""
+            try:
+                return stray.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                stray.kill()
+                stray.wait()
+                return None
+
+        def unavailable(pid, flags=0):
+            raise OSError(errno.ENOSYS, "pidfd_open")
+
+        def exhausted(pid, flags=0):
+            raise OSError(errno.EMFILE, "pidfd_open")
+
+        def vanished(pid, flags=0):
+            raise ProcessLookupError(errno.ESRCH, "pidfd_open")
+
+        def cannot_signal(stray, fd, sig):
+            raise PermissionError(errno.EPERM, "pidfd_send_signal")
+
+        def exits_first(stray, fd, sig):
+            real_os_kill(stray.pid, signal.SIGKILL)
+            stray.wait()
+            raise PermissionError(errno.EPERM, "pidfd_send_signal")
+
+        count, by_number, leaked, stray = sweep_stray()
+        t.check(count == 1 and by_number == [] and leaked == 0 and ended(stray) == -signal.SIGKILL,
+                "_kill_by_cwd signals through the pinned descriptor, not by number",
+                (count, by_number, leaked, stray.returncode))
+        for label, hook in (("no pidfd_open", unavailable), ("no descriptor left", exhausted)):
+            count, by_number, leaked, stray = sweep_stray(pidfd_open=hook)
+            t.check(count == 1 and by_number == [stray.pid] and leaked == 0 and ended(stray) == -signal.SIGKILL,
+                    f"_kill_by_cwd falls back to the number ({label})",
+                    (count, by_number, leaked, stray.returncode))
+        count, by_number, leaked, stray = sweep_stray(pidfd_send=cannot_signal)
+        t.check(count == 1 and by_number == [stray.pid] and leaked == 0 and ended(stray) == -signal.SIGKILL,
+                "a descriptor that cannot signal vouches for the number while its process lives",
+                (count, by_number, leaked, stray.returncode))
+        count, by_number, leaked, stray = sweep_stray(pidfd_send=exits_first)
+        t.check(count == 0 and by_number == [] and leaked == 0 and stray.returncode == -signal.SIGKILL,
+                "a process that exited is never signalled by its number", (count, by_number, leaked))
+        count, by_number, leaked, stray = sweep_stray(pidfd_open=vanished)
+        survived = stray.poll() is None
+        stray.kill()
+        stray.wait()
+        t.check(count == 0 and by_number == [] and leaked == 0 and survived,
+                "a PID that names no process any more is skipped", (count, by_number, leaked, survived))
         _remove_tree(cwd_dir)
 
     # A checker cannot forge the supervisor's report: its stdout is another pipe.
@@ -3535,9 +3920,10 @@ def main(argv=None) -> int:
     parser.add_argument("--allow-unsafe", action="store_true",
                         help="with --validate-export: admit unsafe and partial declarations")
     args = parser.parse_args(argv)
-    # As a command, unconditionally reset SIGCHLD to clean SIG_DFL (clearing
-    # inherited SIG_IGN, SA_NOCLDWAIT, or any custom handler; see `run_quorum`).
-    # Only the main thread may change a disposition; elsewhere `run_quorum` refuses.
+    # As a command, always reset SIGCHLD to the plain default: that clears an
+    # inherited `SIG_IGN` and whatever start-up code left in the kernel (see
+    # `run_quorum`). Only the main thread may change a disposition; from any
+    # other, `run_quorum` refuses instead.
     if hasattr(signal, "SIGCHLD"):
         with contextlib.suppress(ValueError):
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)
