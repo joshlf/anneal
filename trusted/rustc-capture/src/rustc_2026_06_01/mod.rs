@@ -4292,4 +4292,361 @@ pub fn entry() -> u32 {
                 .any(|(path, _)| path.ends_with("src/lib.rs"))
         );
     }
+
+    #[test]
+    fn guard_closes_late_codegen_unexecuted_callees_across_dependencies() {
+        let fx = GuardFixture::new("late_codegen_2hop");
+        let dep = fx.build_dep(
+            "ctfe_dep",
+            "rlib",
+            r##"#![feature(const_trait_impl)]
+use core::any::TypeId;
+
+pub const fn hidden_type_id() -> TypeId {
+    TypeId::of::<u8>()
+}
+
+pub trait HasConst {
+    const VAL: u32;
+}
+impl HasConst for u8 {
+    const VAL: u32 = if false {
+        let _ = hidden_type_id();
+        0
+    } else {
+        1
+    };
+}
+
+pub const trait LateTr {
+    fn f() -> u32;
+}
+impl const LateTr for u8 {
+    fn f() -> u32 {
+        if false {
+            let _ = hidden_type_id();
+        }
+        1
+    }
+}
+"##,
+            &[],
+        );
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+
+        // Associated constant evaluated only during codegen monomorphization,
+        // with an untaken branch calling a forbidden 2-hop helper.
+        let outcome = fx.capture(
+            "late_assoc_const",
+            r##"#[inline(never)]
+fn generic<T: ctfe_dep::HasConst>() -> u32 {
+    const { T::VAL }
+}
+pub fn entry() -> u32 {
+    generic::<u8>()
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "late_assoc_const",
+            &outcome,
+            &[(K::CtfeForbiddenIntrinsic, "type_id")],
+        );
+        assert_kinds(
+            "late_assoc_const",
+            guard_report(&outcome),
+            &[K::CtfeForbiddenIntrinsic],
+        );
+
+        // `const trait` method evaluated only during codegen monomorphization,
+        // with an untaken branch calling a forbidden 2-hop helper.
+        let outcome = fx.capture(
+            "late_const_trait",
+            r##"#![feature(const_trait_impl)]
+use ctfe_dep::LateTr;
+#[inline(never)]
+const fn call_it<T: [const] LateTr>() -> u32 {
+    T::f()
+}
+#[inline(never)]
+fn generic<T: const LateTr>() -> u32 {
+    const { call_it::<T>() }
+}
+pub fn entry() -> u32 {
+    generic::<u8>()
+}
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "late_const_trait",
+            &outcome,
+            &[(K::CtfeForbiddenIntrinsic, "type_id")],
+        );
+        assert_kinds(
+            "late_const_trait",
+            guard_report(&outcome),
+            &[K::CtfeForbiddenIntrinsic],
+        );
+    }
+
+    #[test]
+    fn guard_scans_external_static_allocations_read_by_local_statics() {
+        let fx = GuardFixture::new("extern_static_allocs");
+        let dep = fx.build_dep(
+            "ctfe_dep",
+            "rlib",
+            r##"use core::any::TypeId;
+use core::fmt::Debug;
+
+#[track_caller]
+pub fn tracked_rt() -> u32 {
+    7
+}
+
+pub static DEP_VTABLE: &(dyn Debug + Sync) = &0u8;
+pub static DEP_TID: TypeId = TypeId::of::<u8>();
+pub static DEP_TRACKED_FN: fn() -> u32 = tracked_rt;
+"##,
+            &[],
+        );
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+
+        // A local `static` may read an external `static`, but the external
+        // static's allocation still must not contain vtables, type IDs, or
+        // `#[track_caller]` function pointers, even when discarded.
+        let outcome = fx.capture(
+            "local_reads_extern_statics",
+            r##"pub static LOCAL: usize = {
+    let _ = ctfe_dep::DEP_VTABLE;
+    let _ = ctfe_dep::DEP_TID;
+    let _ = ctfe_dep::DEP_TRACKED_FN;
+    42
+};
+"##,
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "local_reads_extern_statics",
+            &outcome,
+            &[
+                (K::CtfeVtableAlloc, "u8"),
+                (K::CtfeTypeIdAlloc, "u8"),
+                (K::CtfeFnPtrTrackCaller, "ctfe_dep::tracked_rt"),
+            ],
+        );
+    }
+
+    #[test]
+    fn guard_audits_uncalled_track_caller_const_items_and_keeps_runtime_promoteds_clean() {
+        expect_refusal(
+            "uncalled_free_tracked_const_fn",
+            "#[track_caller]\npub const fn uncalled() -> u32 {\n    1\n}\n",
+            &[],
+            &[(K::CtfeTrackCaller, "uncalled")],
+        );
+        expect_refusal(
+            "uncalled_inherent_tracked_const_fn",
+            r##"pub struct S;
+impl S {
+    #[track_caller]
+    pub const fn uncalled() -> u32 {
+        1
+    }
+}
+"##,
+            &[],
+            &[(K::CtfeTrackCaller, "S::uncalled")],
+        );
+        expect_refusal(
+            "uncalled_const_trait_default_tracked",
+            r##"#![feature(const_trait_impl)]
+pub const trait Tr {
+    #[track_caller]
+    fn f() -> u32 {
+        1
+    }
+}
+"##,
+            &[],
+            &[(K::CtfeTrackCaller, "Tr::f")],
+        );
+
+        // Positive control: an ordinary run-time `#[track_caller]` function
+        // that owns an innocent promoted literal must stay clean.
+        expect_published(
+            "runtime_tracked_with_promoted",
+            r##"#[track_caller]
+pub fn runtime_tracked_with_promoted() -> &'static u32 {
+    &42
+}
+"##,
+            &[],
+        );
+    }
+
+    #[test]
+    fn guard_refuses_is_val_statically_known_and_all_anneal_doc_markers() {
+        expect_refusal(
+            "is_val_statically_known_const",
+            r##"#![feature(core_intrinsics)]
+#![allow(internal_features)]
+pub const fn sneaky(x: u32) -> bool {
+    core::intrinsics::is_val_statically_known(x)
+}
+pub const V: bool = sneaky(1);
+"##,
+            &[],
+            &[(K::CtfeForbiddenIntrinsic, "is_val_statically_known")],
+        );
+
+        // Positive control: `core`'s own `u32::pow` uses
+        // `is_val_statically_known` internally and must stay clean.
+        expect_published("core_pow_clean", "pub const POW: u32 = 3u32.pow(4);\n", &[]);
+
+        // `anneal::unsafe_trait=` (and any other `anneal::*` doc marker)
+        // must not admit `env!` as documentation-only.
+        expect_refusal(
+            "doc_env_unsafe_trait_marker",
+            &format!(
+                r##"#[doc = concat!("\u{{200b}}anneal::unsafe_trait=", env!("{GUARD_VAR}"))]
+pub trait MarkedUnsafe {{}}
+"##
+            ),
+            &env_set(GUARD_VAR, "Target"),
+            &[(K::AmbientEnvMacro, "env")],
+        );
+    }
+
+    #[test]
+    fn guard_audits_inline_dependency_constants_in_captured_callees() {
+        let fx = GuardFixture::new("inline_dep_consts");
+        let dep = fx.build_dep(
+            "ctfe_dep",
+            "rlib",
+            r##"use core::any::TypeId;
+use core::fmt::Debug;
+
+#[track_caller]
+pub fn tracked_rt() -> u32 {
+    7
+}
+
+#[inline]
+pub fn return_tid() -> TypeId {
+    const { TypeId::of::<u8>() }
+}
+
+#[inline]
+pub fn return_v() -> &'static (dyn Debug + Sync) {
+    const { &0u8 as &(dyn Debug + Sync) }
+}
+
+#[inline]
+pub fn return_fn() -> fn() -> u32 {
+    const { tracked_rt as fn() -> u32 }
+}
+"##,
+            &["-C", "opt-level=3"],
+        );
+        let externs = GuardFixture::extern_arg("ctfe_dep", &dep);
+
+        let outcome = fx.capture(
+            "inline_dep_tid",
+            "pub fn entry() -> core::any::TypeId { ctfe_dep::return_tid() }\n",
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "inline_dep_tid",
+            &outcome,
+            &[(K::CtfeTypeIdAlloc, "u8")],
+        );
+
+        let outcome = fx.capture(
+            "inline_dep_vtable",
+            "pub fn entry() -> &'static (dyn core::fmt::Debug + Sync) { ctfe_dep::return_v() }\n",
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "inline_dep_vtable",
+            &outcome,
+            &[(K::CtfeVtableAlloc, "u8")],
+        );
+
+        let outcome = fx.capture(
+            "inline_dep_fn_ptr",
+            "pub fn entry() -> fn() -> u32 { ctfe_dep::return_fn() }\n",
+            &externs,
+        );
+        assert_refused(
+            &fx,
+            "inline_dep_fn_ptr",
+            &outcome,
+            &[(K::CtfeFnPtrTrackCaller, "ctfe_dep::tracked_rt")],
+        );
+    }
+
+    #[test]
+    fn guard_removes_stale_manifest_when_flag_value_ends_with_rs() {
+        if run_child_capture_if_requested() {
+            return;
+        }
+        // `should_run_capture_for_args` must not mistake `-o out.rs` for an
+        // input file.
+        assert!(!should_run_capture_for_args(&strings(&[
+            "rustc",
+            "--crate-type=lib",
+            "-o",
+            "/tmp/out.rs",
+        ])));
+        assert!(should_run_capture_for_args(&strings(&[
+            "rustc",
+            "--crate-type=lib",
+            "src/lib.rs",
+            "-o",
+            "/tmp/out.rs",
+        ])));
+
+        // Without `--crate-name`, `-o .../output.rs` after `lib.rs` must not
+        // divert pre-compiler stale-manifest removal away from unit `lib`.
+        let fx = GuardFixture::new("stale_manifest_with_dash_o");
+        let dep = fx.build_dep("ctfe_dep", "proc-macro", PROC_MACRO_DEP, &[]);
+        let root_file = fx.write("crate/lib.rs", "ctfe_dep::exit_now!();\n");
+        let stale = fx.manifest_path("lib");
+        fx.write("capture/lib/UnitCaptureManifest.json", "{\"stale\": true}");
+        assert!(stale.exists());
+
+        let mut args = strings(&[
+            "anneal-rustc-capture",
+            "rustc",
+            "--crate-type=lib",
+            "--edition=2021",
+            "--sysroot",
+            &test_sysroot(),
+        ]);
+        args.extend(GuardFixture::extern_arg("ctfe_dep", &dep));
+        args.push(root_file.to_string_lossy().into_owned());
+        args.push("-o".to_owned());
+        args.push(fx.root.join("out/output.rs").to_string_lossy().into_owned());
+
+        let child = run_capture_in_child(
+            "guard_removes_stale_manifest_when_flag_value_ends_with_rs",
+            &fx,
+            &fx.root,
+            &args,
+        );
+        assert!(child.started, "the child must have started the capture");
+        assert_eq!(child.status.code(), Some(0));
+        assert!(child.outcome.is_none());
+        assert!(
+            !stale.exists(),
+            "the stale manifest for `lib` must be removed despite `-o output.rs`"
+        );
+    }
 }

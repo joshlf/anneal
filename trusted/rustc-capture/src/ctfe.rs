@@ -34,7 +34,7 @@
 //! [`SessionGuard::finalize`] turns what the three parts recorded into a
 //! `CtfeAuditReport` after the compiler has returned.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -228,6 +228,30 @@ struct EvalFrame {
 thread_local! {
     /// The evaluations in progress on this thread, innermost last.
     static EVAL_STACK: RefCell<Vec<EvalFrame>> = const { RefCell::new(Vec::new()) };
+    /// Re-entrancy guard while [`drain_worklist`] forces missing body
+    /// summaries after analysis.
+    static IN_CLOSURE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ClosureGuard;
+
+impl ClosureGuard {
+    fn try_enter() -> Option<Self> {
+        IN_CLOSURE.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for ClosureGuard {
+    fn drop(&mut self) {
+        IN_CLOSURE.with(|flag| flag.set(false));
+    }
 }
 
 struct EvalGuard;
@@ -266,6 +290,7 @@ fn current_eval_root() -> Option<BodyKey> {
 
 fn reset_eval_stack() {
     EVAL_STACK.with(|s| s.borrow_mut().clear());
+    IN_CLOSURE.with(|flag| flag.set(false));
 }
 
 /// What scanning one MIR body found.
@@ -294,6 +319,12 @@ struct CtfeAuditState {
     static_roots: BTreeSet<BodyKey>,
     local_const_roots: BTreeSet<BodyKey>,
     selected_const_roots: BTreeSet<BodyKey>,
+    /// Bodies whose summaries and transitive callees have already been forced
+    /// by [`drain_worklist`].
+    closed_bodies: BTreeSet<BodyKey>,
+    /// Newly added roots or newly summarized bodies not yet drained by
+    /// [`drain_worklist`].
+    pending_closure: BTreeSet<BodyKey>,
     body_summaries: BTreeMap<BodyKey, CtfeBodySummary>,
     /// Findings on the MIR of a local body as it was before
     /// `mir_for_ctfe` rewrote `const_eval_select` calls. They count if the
@@ -325,6 +356,8 @@ impl CtfeAuditState {
             static_roots: BTreeSet::new(),
             local_const_roots: BTreeSet::new(),
             selected_const_roots: BTreeSet::new(),
+            closed_bodies: BTreeSet::new(),
+            pending_closure: BTreeSet::new(),
             body_summaries: BTreeMap::new(),
             pre_remap_findings: BTreeMap::new(),
             unconditional: BTreeSet::new(),
@@ -630,9 +663,9 @@ fn def_path(tcx: TyCtxt<'_>, def_id: DefId) -> String {
 /// families), diagnostic type formatting (`type_name`), the interpreter's
 /// heap (`const_allocate`, `const_deallocate`, `const_make_global`), or on
 /// whether the code runs at compile time at all (`ptr_guaranteed_cmp`,
-/// `const_eval_select`). The names are those of the `#[rustc_intrinsic]`
-/// functions in `library/core/src/intrinsics/mod.rs` of
-/// `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`.
+/// `const_eval_select`, `is_val_statically_known`). The names are those of
+/// the `#[rustc_intrinsic]` functions in `library/core/src/intrinsics/mod.rs`
+/// of `14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`.
 ///
 /// This list is a modeling choice of the guard, not a `rustc` guarantee: an
 /// intrinsic added by a later compiler is not on it.
@@ -658,6 +691,7 @@ fn is_forbidden_ctfe_intrinsic(name: Symbol) -> bool {
             | sym::const_make_global
             | sym::ptr_guaranteed_cmp
             | sym::const_eval_select
+            | sym::is_val_statically_known
     )
 }
 
@@ -872,18 +906,37 @@ fn is_core_guaranteed_cmp_api(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
 /// intrinsic, or a `#[track_caller]` function that is not an exempt `core`
 /// helper.
 ///
-/// One intrinsic is treated by who uses it. `ptr_guaranteed_cmp` compares
-/// two pointers and may answer "unknown" at compile time where a run-time
-/// comparison would answer yes or no. `core` uses it internally, for
-/// example in `<*const T>::is_null`, in ways that either give the run-time
-/// answer or stop the evaluation, and the checks `core` builds on it for
-/// unsafe preconditions are not even executed at compile time. A reference
-/// from a body of the authenticated `core` is therefore not reported; a
-/// reference from any other body to the intrinsic or to the functions that
-/// expose its "unknown" ([`is_core_guaranteed_cmp_api`]) is. This is a
-/// modeling choice: it trusts `core` to keep its own compile-time and
-/// run-time behavior consistent, as it already has to for the
-/// `const_eval_select` calls that are invisible in its compiled MIR.
+/// Two intrinsics are treated by who uses them:
+///
+/// - `ptr_guaranteed_cmp` compares two pointers and may answer "unknown" at
+///   compile time where a run-time comparison would answer yes or no. `core`
+///   uses it internally, for example in `<*const T>::is_null`, in ways that
+///   either give the run-time answer or stop the evaluation, and the checks
+///   `core` builds on it for unsafe preconditions are not even executed at
+///   compile time.
+/// - `is_val_statically_known` always returns `false` during constant
+///   evaluation while LLVM may return `true` at run time; `rustc`
+///   (`14210df0e27ccd7d9e6a05b8085cbd438e4bbc65`) implements it in
+///   [`compiler/rustc_const_eval/src/const_eval/machine.rs` lines 544-548](https://github.com/rust-lang/rust/blob/14210df0e27ccd7d9e6a05b8085cbd438e4bbc65/compiler/rustc_const_eval/src/const_eval/machine.rs#L544-L548):
+///
+///   ```text
+///   // The intrinsic represents whether the value is known to the optimizer (LLVM).
+///   // We're not doing any optimizations here, so there is no optimizer that could know the value.
+///   // (We know the value here in the machine of course, but this is the runtime of that code,
+///   // not the optimization stage.)
+///   sym::is_val_statically_known => ecx.write_scalar(Scalar::from_bool(false), dest)?,
+///   ```
+///
+///   `core` uses it internally as a semantics-preserving optimization hint
+///   (for example in integer `pow`).
+///
+/// A reference from a body of the authenticated `core` to either intrinsic is
+/// therefore not reported; a reference from any other body to either
+/// intrinsic or to the functions that expose `ptr_guaranteed_cmp`'s "unknown"
+/// ([`is_core_guaranteed_cmp_api`]) is. This is a modeling choice: it trusts
+/// `core` to keep its own compile-time and run-time behavior consistent, as
+/// it already has to for the `const_eval_select` calls that are invisible in
+/// its compiled MIR.
 fn check_def_identity(
     tcx: TyCtxt<'_>,
     owner_path: &str,
@@ -903,7 +956,10 @@ fn check_def_identity(
     }
     if let Some(intr) = tcx.intrinsic(target)
         && is_forbidden_ctfe_intrinsic(intr.name)
-        && !(intr.name == sym::ptr_guaranteed_cmp && summary.in_trusted_core)
+        && !(matches!(
+            intr.name,
+            sym::ptr_guaranteed_cmp | sym::is_val_statically_known
+        ) && summary.in_trusted_core)
     {
         summary.violations.push(CtfeViolation::new(
             CtfeViolationKind::CtfeForbiddenIntrinsic,
@@ -1232,7 +1288,6 @@ struct CtfeMirScanner<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     owner_path: &'a str,
     body: &'a mir::Body<'tcx>,
-    is_static_initializer: bool,
     summary: CtfeBodySummary,
 }
 
@@ -1240,13 +1295,13 @@ impl<'tcx> CtfeMirScanner<'_, 'tcx> {
     fn scan_mir_const(&mut self, constant: mir::Const<'tcx>) {
         scan_ty(self.tcx, self.owner_path, constant.ty(), &mut self.summary);
         match constant {
-            mir::Const::Val(cv, _) => scan_const_val(
-                self.tcx,
-                self.owner_path,
-                cv,
-                self.is_static_initializer,
-                &mut self.summary,
-            ),
+            mir::Const::Val(cv, _) => {
+                // Record `CtfeStaticRef` unconditionally here so that
+                // `collect_bfs_violations` is the sole place that exempts
+                // static-to-static references (only on `static_roots` whose
+                // summary has `is_static_initializer == true`).
+                scan_const_val(self.tcx, self.owner_path, cv, false, &mut self.summary);
+            }
             mir::Const::Unevaluated(uv, _) => {
                 scan_generic_args(self.tcx, self.owner_path, uv.args, &mut self.summary);
                 self.summary
@@ -1379,26 +1434,37 @@ impl<'tcx> MirVisitor<'tcx> for CtfeMirScanner<'_, 'tcx> {
     }
 }
 
-/// Summarizes `body`, the MIR of `owner_def` (or of one of its promoted
-/// constants).
+/// Summarizes `body`, the MIR of `owner_def` (or, when `is_promoted` is
+/// `true`, one of its promoted constants).
+///
+/// For non-promoted compile-time bodies (`const`, `static`, `const fn`,
+/// `const` closures, and shims), `owner_def` itself is checked via
+/// [`check_def_identity`] so uncalled `#[track_caller] pub const fn` items,
+/// inherent `#[track_caller] const fn` methods, `const trait` defaults, and
+/// cached `mir_for_ctfe` bodies cannot bypass call-site checks. Promoted
+/// fragments are excluded from checking `owner_def` because an ordinary
+/// run-time `#[track_caller] fn` may own innocent promoted literals.
 fn summarize_mir_body<'tcx>(
     tcx: TyCtxt<'tcx>,
     owner_def: DefId,
     body: &mir::Body<'tcx>,
     is_static_initializer: bool,
+    is_promoted: bool,
 ) -> CtfeBodySummary {
     let owner_path = def_path(tcx, owner_def);
-    let summary = CtfeBodySummary {
+    let mut summary = CtfeBodySummary {
         is_static_initializer,
         in_trusted_core: is_trusted_core_crate(tcx, owner_def),
         path: owner_path.clone(),
         ..CtfeBodySummary::default()
     };
+    if !is_promoted {
+        check_def_identity(tcx, &owner_path, owner_def, &mut summary);
+    }
     let mut scanner = CtfeMirScanner {
         tcx,
         owner_path: &owner_path,
         body,
-        is_static_initializer,
         summary,
     };
     scanner.visit_body(body);
@@ -1446,10 +1512,15 @@ fn record_hook_summary(summary: CtfeBodySummary, to_eval_roots: bool) {
     }
     with_state(|s| {
         s.unconditional.extend(summary.violations);
-        if to_eval_roots {
-            s.eval_roots.extend(summary.callees);
-        } else {
-            s.static_roots.extend(summary.callees);
+        for callee in summary.callees {
+            if to_eval_roots {
+                s.eval_roots.insert(callee);
+            } else {
+                s.static_roots.insert(callee);
+            }
+            if !s.closed_bodies.contains(&callee) {
+                s.pending_closure.insert(callee);
+            }
         }
     });
 }
@@ -1512,6 +1583,9 @@ fn commit_eval_root<'tcx>(
         } else {
             s.eval_roots.insert(root.key);
         }
+        if !s.closed_bodies.contains(&root.key) {
+            s.pending_closure.insert(root.key);
+        }
     });
     let mut arg_summary = CtfeBodySummary::default();
     scan_generic_args(
@@ -1550,6 +1624,7 @@ fn hook_eval_alloc<'tcx>(
         );
         record_hook_summary(summary, !root.is_static);
     }
+    drain_post_analysis_if_idle(tcx);
     res
 }
 
@@ -1574,6 +1649,7 @@ fn hook_eval_const_val<'tcx>(
         scan_const_val(tcx, &root.owner_path, *cv, root.is_static, &mut summary);
         record_hook_summary(summary, !root.is_static);
     }
+    drain_post_analysis_if_idle(tcx);
     res
 }
 
@@ -1584,9 +1660,13 @@ fn hook_eval_static_local<'tcx>(
     let read_from_const = in_const_eval();
     let did = def_id.to_def_id();
     let owner_path = def_path(tcx, did);
+    let root_key = BodyKey::new(did, None);
     with_state(|s| {
         s.hook_hits.eval_static_initializer_local += 1;
-        s.static_roots.insert(BodyKey::new(did, None));
+        s.static_roots.insert(root_key);
+        if !s.closed_bodies.contains(&root_key) {
+            s.pending_closure.insert(root_key);
+        }
         if read_from_const {
             s.unconditional.insert(CtfeViolation::new(
                 CtfeViolationKind::CtfeStaticRead,
@@ -1596,7 +1676,7 @@ fn hook_eval_static_local<'tcx>(
         }
     });
     let res = {
-        let _guard = EvalGuard::enter(EvalKind::Static, BodyKey::new(did, None));
+        let _guard = EvalGuard::enter(EvalKind::Static, root_key);
         (orig_providers().eval_static_local)(tcx, def_id)
     };
     if let Ok(alloc) = &res {
@@ -1604,6 +1684,7 @@ fn hook_eval_static_local<'tcx>(
         scan_const_allocation(tcx, &owner_path, *alloc, true, &mut summary);
         record_hook_summary(summary, false);
     }
+    drain_post_analysis_if_idle(tcx);
     res
 }
 
@@ -1612,8 +1693,8 @@ fn hook_eval_static_extern<'tcx>(
     def_id: DefId,
 ) -> EvalStaticInitializerRawResult<'tcx> {
     let read_from_const = in_const_eval();
+    let owner_path = def_path(tcx, def_id);
     let violation = read_from_const.then(|| {
-        let owner_path = def_path(tcx, def_id);
         CtfeViolation::new(
             CtfeViolationKind::CtfeStaticRead,
             owner_path.clone(),
@@ -1624,8 +1705,20 @@ fn hook_eval_static_extern<'tcx>(
         s.hook_hits.eval_static_initializer_extern += 1;
         s.unconditional.extend(violation);
     });
-    let _guard = EvalGuard::enter(EvalKind::Static, BodyKey::new(def_id, None));
-    (orig_providers().eval_static_extern)(tcx, def_id)
+    let res = {
+        let _guard = EvalGuard::enter(EvalKind::Static, BodyKey::new(def_id, None));
+        (orig_providers().eval_static_extern)(tcx, def_id)
+    };
+    if let Ok(alloc) = &res {
+        // Inspect the external static's allocation too: a local `static`
+        // initializer can read an external `static` holding a `TypeId`,
+        // vtable, or `#[track_caller]` function pointer and discard it.
+        let mut summary = CtfeBodySummary::default();
+        scan_const_allocation(tcx, &owner_path, *alloc, true, &mut summary);
+        record_hook_summary(summary, false);
+    }
+    drain_post_analysis_if_idle(tcx);
+    res
 }
 
 /// Stores the summary of a body the compiler just produced.
@@ -1647,6 +1740,9 @@ fn record_mir_body_summary(key: BodyKey, summary: CtfeBodySummary) {
                 s.eval_roots.insert(key);
             } else {
                 s.static_roots.insert(key);
+            }
+            if !s.closed_bodies.contains(&key) {
+                s.pending_closure.insert(key);
             }
         }
     });
@@ -1673,7 +1769,7 @@ fn hook_mir_for_ctfe_local<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> &'tcx
     let body = (orig_providers().mir_for_ctfe_local)(tcx, def_id);
     let did = def_id.to_def_id();
     check_evaluated_track_caller(tcx, did);
-    let summary = summarize_mir_body(tcx, did, body, tcx.is_static(did));
+    let summary = summarize_mir_body(tcx, did, body, tcx.is_static(did), false);
     record_mir_body_summary(BodyKey::new(did, None), summary);
     body
 }
@@ -1682,7 +1778,7 @@ fn hook_mir_for_ctfe_extern<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> &'tcx mir
     with_state(|s| s.hook_hits.mir_for_ctfe_extern += 1);
     let body = (orig_providers().mir_for_ctfe_extern)(tcx, def_id);
     check_evaluated_track_caller(tcx, def_id);
-    let summary = summarize_mir_body(tcx, def_id, body, tcx.is_static(def_id));
+    let summary = summarize_mir_body(tcx, def_id, body, tcx.is_static(def_id), false);
     record_mir_body_summary(BodyKey::new(def_id, None), summary);
     body
 }
@@ -1704,7 +1800,7 @@ fn record_promoted_summaries<'tcx>(
         .map(|(p, b)| {
             (
                 BodyKey::new(did, Some(p.as_u32())),
-                summarize_mir_body(tcx, did, b, is_static_init),
+                summarize_mir_body(tcx, did, b, is_static_init, true),
             )
         })
         .collect();
@@ -1719,6 +1815,9 @@ fn record_promoted_summaries<'tcx>(
                     s.eval_roots.insert(k);
                 } else {
                     s.static_roots.insert(k);
+                }
+                if !s.closed_bodies.contains(&k) {
+                    s.pending_closure.insert(k);
                 }
             }
         }
@@ -1755,7 +1854,7 @@ fn hook_mir_shims<'tcx>(tcx: TyCtxt<'tcx>, inst: ty::InstanceKind<'tcx>) -> mir:
     if in_any_ctfe_eval() {
         check_evaluated_track_caller(tcx, inst.def_id());
         record_hook_summary(
-            summarize_mir_body(tcx, inst.def_id(), &body, false),
+            summarize_mir_body(tcx, inst.def_id(), &body, false, false),
             in_const_eval(),
         );
     }
@@ -2131,15 +2230,12 @@ fn promoted_bodies<'tcx>(
 /// library's `pub const fn` is evaluated in the crates that use it, and
 /// those crates see only its metadata.
 ///
-/// Two findings are recorded for seeds directly:
-///
-/// - a `type const` item is refused outright. Its value is part of the type
-///   system and has no body to scan;
-/// - a `#[track_caller]` method of a local trait implementation is refused.
-///   Such a method can be reached through the trait without any body naming
-///   it, and once this function has asked for its MIR, a later evaluation
-///   finds that MIR cached and the hook that would have reported it
-///   ([`check_evaluated_track_caller`]) does not run again.
+/// A `type const` item is refused outright during seeding because its value
+/// is part of the type system and has no body to scan. Every seeded
+/// non-promoted compile-time body (`const`, `static`, `const fn`, `const`
+/// trait impl or default method, `const` closure) also has its own identity
+/// checked by `summarize_mir_body`, catching uncalled `#[track_caller]`
+/// compile-time functions as well as cached `mir_for_ctfe` bodies.
 ///
 /// The function may be called more than once in a session; seeding happens
 /// the first time, the closure every time (new roots appear when the
@@ -2153,41 +2249,84 @@ pub fn audit_after_analysis(tcx: TyCtxt<'_>) {
     if need_seed {
         seed_local_roots(tcx);
     }
+    drain_worklist(tcx);
+    with_state(|s| s.after_analysis_completed = true);
+}
 
-    let mut worklist: VecDeque<BodyKey> = with_state(|s| {
-        s.eval_roots
-            .iter()
-            .chain(s.local_const_roots.iter())
-            .chain(s.static_roots.iter())
-            .chain(s.selected_const_roots.iter())
-            .copied()
-            .collect()
-    })
-    .unwrap_or_default();
-    let mut visited = BTreeSet::new();
-    while let Some(key) = worklist.pop_front() {
-        if !visited.insert(key) {
-            continue;
-        }
-        let def_id = key.def_id();
-        let already = with_state(|s| s.body_summaries.contains_key(&key)).unwrap_or(true);
-        if !already {
-            force_summary(tcx, key, def_id);
-        }
-        let callees: Vec<BodyKey> = with_state(|s| {
-            s.body_summaries
-                .get(&key)
-                .map(|sum| sum.callees.clone())
-                .unwrap_or_default()
+/// Closes any new compile-time bodies discovered during monomorphization or
+/// code generation (after `after_analysis` has returned, while `tcx` is
+/// still alive).
+///
+/// Without this, a generic `const { T::VAL }` evaluated during codegen can
+/// load an external body whose untaken branch calls a forbidden helper;
+/// because `SessionGuard::finalize` runs after `tcx` is dropped, that
+/// unexecuted callee would otherwise never have its MIR summarized.
+fn drain_post_analysis_if_idle(tcx: TyCtxt<'_>) {
+    if in_any_ctfe_eval() {
+        return;
+    }
+    let should_drain = with_state(|s| s.after_analysis_completed && !s.pending_closure.is_empty())
+        .unwrap_or(false);
+    if should_drain {
+        drain_worklist(tcx);
+    }
+}
+
+/// Forces summaries for every root and reachable callee not yet in
+/// `closed_bodies`.
+fn drain_worklist(tcx: TyCtxt<'_>) {
+    let Some(_guard) = ClosureGuard::try_enter() else {
+        return;
+    };
+    loop {
+        let mut worklist: VecDeque<BodyKey> = with_state(|s| {
+            let mut initial: BTreeSet<BodyKey> = std::mem::take(&mut s.pending_closure);
+            for &key in s
+                .eval_roots
+                .iter()
+                .chain(s.local_const_roots.iter())
+                .chain(s.static_roots.iter())
+                .chain(s.selected_const_roots.iter())
+            {
+                if !s.closed_bodies.contains(&key) {
+                    initial.insert(key);
+                }
+            }
+            initial.into_iter().collect()
         })
         .unwrap_or_default();
-        for callee in callees {
-            if !visited.contains(&callee) {
+        if worklist.is_empty() {
+            break;
+        }
+        while let Some(key) = worklist.pop_front() {
+            let already_closed = with_state(|s| !s.closed_bodies.insert(key)).unwrap_or(true);
+            if already_closed {
+                continue;
+            }
+            let def_id = key.def_id();
+            let already_summarized =
+                with_state(|s| s.body_summaries.contains_key(&key)).unwrap_or(true);
+            if !already_summarized {
+                force_summary(tcx, key, def_id);
+            }
+            let callees: Vec<BodyKey> = with_state(|s| {
+                s.body_summaries
+                    .get(&key)
+                    .map(|sum| {
+                        sum.callees
+                            .iter()
+                            .copied()
+                            .filter(|callee| !s.closed_bodies.contains(callee))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+            for callee in callees {
                 worklist.push_back(callee);
             }
         }
     }
-    with_state(|s| s.after_analysis_completed = true);
 }
 
 fn seed_local_roots(tcx: TyCtxt<'_>) {
@@ -2221,14 +2360,6 @@ fn seed_local_roots(tcx: TyCtxt<'_>) {
         };
         if has_ctfe_mir(tcx, did) {
             roots.push(BodyKey::new(did, None));
-            if matches!(kind, DefKind::AssocFn)
-                && tcx.impl_of_assoc(did).is_some_and(|imp| {
-                    matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true })
-                })
-                && let Some(violation) = evaluated_track_caller_violation(tcx, did)
-            {
-                findings.push(violation);
-            }
         }
         // Promoted constants are evaluated at compile time whatever body
         // they were lifted out of, so those of ordinary functions are
@@ -2269,6 +2400,7 @@ fn force_summary(tcx: TyCtxt<'_>, key: BodyKey, def_id: DefId) {
             path: owner_path.clone(),
             ..CtfeBodySummary::default()
         };
+        check_def_identity(tcx, &owner_path, def_id, &mut summary);
         scan_ty(
             tcx,
             &owner_path,
@@ -2305,10 +2437,13 @@ fn force_summary(tcx: TyCtxt<'_>, key: BodyKey, def_id: DefId) {
 ///   because the compiler answers from its cache, without calling the
 ///   hooks, when it evaluated the same constant earlier in the session.
 ///
-/// The constant's type and an already evaluated value are not scanned.
-/// They belong to the run-time body being captured: a call to a
-/// `#[track_caller]` function or a reference to a `static` there is
-/// ordinary run-time code, not compile-time evaluation.
+/// The constant's type is not scanned (it belongs to the run-time body being
+/// captured, where calling a run-time `#[track_caller]` function or taking a
+/// run-time `&STATIC` is ordinary code). The resulting [`ConstValue`] *is*
+/// scanned for ambient global allocations (`TypeId`, vtables, and
+/// `#[track_caller]` function pointers) while permitting run-time `static`
+/// references, so pre-folded `Const::Val` operands from dependencies cannot
+/// smuggle ambient compile-time values into captured MIR.
 ///
 /// Two shapes of constant are refused without asking the compiler, because
 /// asking would abort it.
@@ -2371,6 +2506,35 @@ fn force_summary(tcx: TyCtxt<'_>, key: BodyKey, def_id: DefId) {
 /// Not covered: what a captured run-time body does with caller locations
 /// at run time. That is a question for the semantics the captured MIR is
 /// given, not for this guard.
+/// Inspects a constant value about to be serialized into captured MIR for
+/// ambient global allocations (`TypeId`, vtables, or `#[track_caller]`
+/// function pointers). Static references are permitted because the enclosing
+/// body may be an ordinary run-time function.
+fn check_serialized_const_value<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner_path: &str,
+    value: ConstValue,
+) -> Result<ConstValue, String> {
+    let mut summary = CtfeBodySummary::default();
+    scan_const_val(tcx, owner_path, value, true, &mut summary);
+    if !summary.callees.is_empty() {
+        with_state(|s| {
+            for callee in &summary.callees {
+                s.selected_const_roots.insert(*callee);
+                if !s.closed_bodies.contains(callee) {
+                    s.pending_closure.insert(*callee);
+                }
+            }
+        });
+    }
+    if !summary.violations.is_empty() {
+        let first = summary.violations[0].message.clone();
+        with_state(|s| s.unconditional.extend(summary.violations));
+        return Err(first);
+    }
+    Ok(value)
+}
+
 pub fn eval_mir_const_audited<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
@@ -2393,13 +2557,16 @@ pub fn eval_mir_const_audited<'tcx>(
         return Err("constant not evaluated: the capture guard is not active".to_owned());
     }
     match constant {
-        mir::Const::Val(value, _) => Ok(value),
+        mir::Const::Val(value, _) => check_serialized_const_value(tcx, "MIR constant", value),
         mir::Const::Unevaluated(uv, _) => {
+            let resolved_def = ty::Instance::try_resolve(tcx, typing_env, uv.def, uv.args)
+                .ok()
+                .flatten()
+                .map(|instance| instance.def_id());
             // See "A promoted constant named through another body" above.
             if let Some(promoted) = uv.promoted
-                && let Ok(Some(instance)) =
-                    ty::Instance::try_resolve(tcx, typing_env, uv.def, uv.args)
-                && (instance.def_id() != uv.def
+                && let Some(resolved) = resolved_def
+                && (resolved != uv.def
                     || promoted_bodies(tcx, uv.def)
                         .is_none_or(|bodies| promoted.as_usize() >= bodies.len()))
             {
@@ -2407,7 +2574,7 @@ pub fn eval_mir_const_audited<'tcx>(
                     "promoted constant {} of `{}` cannot be evaluated under `{}`",
                     promoted.as_u32(),
                     def_path(tcx, uv.def),
-                    def_path(tcx, instance.def_id()),
+                    def_path(tcx, resolved),
                 ));
             }
             let value = constant
@@ -2416,16 +2583,33 @@ pub fn eval_mir_const_audited<'tcx>(
             // Only a constant that produced a value is a root: a constant
             // that is still too generic to evaluate (in the body of a
             // generic callee, say) contributes nothing to the captured
-            // unit.
+            // unit. Record both `uv.def` and its resolved impl (for trait
+            // associated constants).
+            let promoted = uv.promoted.map(|p| p.as_u32());
             with_state(|s| {
-                s.selected_const_roots
-                    .insert(BodyKey::new(uv.def, uv.promoted.map(|p| p.as_u32())));
+                let raw_key = BodyKey::new(uv.def, promoted);
+                s.selected_const_roots.insert(raw_key);
+                if !s.closed_bodies.contains(&raw_key) {
+                    s.pending_closure.insert(raw_key);
+                }
+                if let Some(resolved) = resolved_def
+                    && resolved != uv.def
+                {
+                    let res_key = BodyKey::new(resolved, promoted);
+                    s.selected_const_roots.insert(res_key);
+                    if !s.closed_bodies.contains(&res_key) {
+                        s.pending_closure.insert(res_key);
+                    }
+                }
             });
-            Ok(value)
+            check_serialized_const_value(tcx, &def_path(tcx, uv.def), value)
         }
-        mir::Const::Ty(_, ct) if matches!(ct.kind(), ty::ConstKind::Value(_)) => constant
-            .eval(tcx, typing_env, span)
-            .map_err(|err| format!("type-level constant could not be evaluated: {err:?}")),
+        mir::Const::Ty(_, ct) if matches!(ct.kind(), ty::ConstKind::Value(_)) => {
+            let value = constant
+                .eval(tcx, typing_env, span)
+                .map_err(|err| format!("type-level constant could not be evaluated: {err:?}"))?;
+            check_serialized_const_value(tcx, "MIR constant", value)
+        }
         mir::Const::Ty(..) => Err(format!("type-level constant is not a value: {constant:?}")),
     }
 }
@@ -2628,6 +2812,23 @@ fn collect_doc_attr_spans(tcx: TyCtxt<'_>) -> Vec<(Span, Symbol)> {
     out
 }
 
+/// Whether `doc_str` carries an Anneal documentation marker that the capture
+/// or downstream tooling interprets as specification metadata (including
+/// `anneal::type_invariant=`, `anneal::unsafe_impl=`, `anneal::unsafe_trait=`,
+/// and any other `anneal::*` marker prefix).
+fn is_anneal_doc_marker(doc_str: &str) -> bool {
+    if crate::rustc_2026_06_01::specs::parse_doc_spec_marker(doc_str).is_some() {
+        return true;
+    }
+    doc_str.lines().any(|raw_line| {
+        raw_line
+            .trim()
+            .trim_start_matches('\u{200b}')
+            .trim()
+            .starts_with("anneal::")
+    })
+}
+
 /// Whether the `env!` / `option_env!` expansion `expn` only feeds
 /// documentation.
 ///
@@ -2706,7 +2907,7 @@ fn is_doc_only_env_expansion(
         parent = ancestor.data.parent;
     }
     for (ds, comment) in enclosing_docs {
-        if crate::rustc_2026_06_01::specs::parse_doc_spec_marker(comment.as_str()).is_some() {
+        if is_anneal_doc_marker(comment.as_str()) {
             return false;
         }
         let enclosed_by_macro = expansions.values().any(|other| {

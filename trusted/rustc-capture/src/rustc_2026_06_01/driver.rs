@@ -14,6 +14,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
@@ -98,14 +99,17 @@ struct PendingCapture {
     written_files: Vec<PathBuf>,
 }
 
+static NEXT_MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 impl PendingCapture {
     /// Publishes the manifest: writes it to a temporary file next to its
     /// final place, flushes it to disk, and renames it over the final name.
     /// A reader sees either no manifest or the complete one.
     fn commit(self) -> Result<(), String> {
+        let seq = NEXT_MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
             .manifest_path
-            .with_extension(format!("json.tmp-{}", std::process::id()));
+            .with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
         let write = || -> std::io::Result<()> {
             let mut file = fs::File::create(&tmp_path)?;
             file.write_all(self.manifest_json.as_bytes())?;
@@ -977,6 +981,48 @@ fn detect_sysroot(rustc_bin: &str) -> Option<String> {
     }
 }
 
+/// Returns `true` if `arg` is a `rustc` flag whose value is supplied as the
+/// immediately following command-line token (so that value must not be
+/// mistaken for a positional `.rs` crate-root argument).
+fn rustc_flag_takes_separate_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-o" | "--out-dir"
+            | "-L"
+            | "-l"
+            | "--extern"
+            | "-C"
+            | "--codegen"
+            | "-Z"
+            | "--cfg"
+            | "--check-cfg"
+            | "--emit"
+            | "--crate-type"
+            | "--crate-name"
+            | "--sysroot"
+            | "--target"
+            | "-A"
+            | "-W"
+            | "-D"
+            | "-F"
+            | "--allow"
+            | "--warn"
+            | "--deny"
+            | "--forbid"
+            | "--force-warn"
+            | "--cap-lints"
+            | "--edition"
+            | "--error-format"
+            | "--json"
+            | "--color"
+            | "--remap-path-prefix"
+            | "--env-set"
+            | "--diagnostic-width"
+            | "--print"
+            | "--explain"
+    )
+}
+
 /// Returns `true` if `rustc_args` represents a crate compilation that should
 /// be captured (rather than `--version`, `--print`, or Cargo's `___` probe /
 /// `build_script_build`).
@@ -987,6 +1033,14 @@ pub fn should_run_capture_for_args(rustc_args: &[String]) -> bool {
 
     let mut iter = rustc_args.iter().skip(1);
     while let Some(arg) = iter.next() {
+        if arg == "--" {
+            if let Some(pos) = iter.next()
+                && pos.ends_with(".rs")
+            {
+                input_file = Some(pos.as_str());
+            }
+            break;
+        }
         if arg == "--version"
             || arg == "-V"
             || arg == "-vV"
@@ -1015,6 +1069,8 @@ pub fn should_run_capture_for_args(rustc_args: &[String]) -> bool {
             if kind == "proc-macro" {
                 is_proc_macro = true;
             }
+        } else if rustc_flag_takes_separate_value(arg) {
+            let _ = iter.next();
         } else if !arg.starts_with('-') && arg.ends_with(".rs") {
             input_file = Some(arg.as_str());
         }
@@ -1200,10 +1256,23 @@ fn unit_id_from_args(rustc_args: &[String], unit_id_override: Option<&str>) -> O
     let mut input_stem: Option<String> = None;
     let mut iter = rustc_args.iter().skip(1);
     while let Some(arg) = iter.next() {
+        if arg == "--" {
+            if let Some(pos) = iter.next()
+                && pos.ends_with(".rs")
+            {
+                input_stem = Path::new(pos)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(|stem| stem.replace('-', "_"));
+            }
+            break;
+        }
         if arg == "--crate-name" {
             crate_name = iter.next().cloned();
         } else if let Some(name) = arg.strip_prefix("--crate-name=") {
             crate_name = Some(name.to_owned());
+        } else if rustc_flag_takes_separate_value(arg) {
+            let _ = iter.next();
         } else if !arg.starts_with('-') && arg.ends_with(".rs") {
             input_stem = Path::new(arg)
                 .file_stem()
@@ -1342,16 +1411,19 @@ fn run_capture_session(
         let message = render_violations(&report.violations);
         return fail(Some(message), Some(report));
     }
-    let (true, true, Some(pending)) = (report.completed, callbacks.analysis_completed, pending)
-    else {
-        return fail(
-            Some(
-                "the compiler returned without completing the capture; no unit manifest was \
-                 published"
-                    .to_owned(),
-            ),
-            Some(report),
-        );
+    let pending = match (report.completed, callbacks.analysis_completed, pending) {
+        (true, true, Some(pending)) => pending,
+        (_, _, pending) => {
+            discard(pending);
+            return fail(
+                Some(
+                    "the compiler returned without completing the capture; no unit manifest was \
+                     published"
+                        .to_owned(),
+                ),
+                Some(report),
+            );
+        }
     };
     if !guard_config.is_strict() {
         // Audit-only: a configuration weaker than the strict one never

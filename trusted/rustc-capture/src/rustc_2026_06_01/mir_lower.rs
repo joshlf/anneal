@@ -3003,14 +3003,15 @@ fn record_referenced_operand<'tcx>(
             typing_env
         };
         // Evaluated under the capture guard, like the operands that are
-        // lowered into the captured body (`lower_const_operand`).
-        let cv_opt = if effective_const.has_escaping_bound_vars() {
-            match effective_const {
-                Const::Val(cv, _) => Some(cv),
-                _ => None,
-            }
-        } else {
+        // lowered into the captured body (`lower_const_operand`). Even a
+        // pre-evaluated `Const::Val` with escaping bound vars in its type goes
+        // through `eval_mir_const_audited` so ambient allocations are checked.
+        let cv_opt = if !effective_const.has_escaping_bound_vars()
+            || matches!(effective_const, Const::Val(..))
+        {
             crate::ctfe::eval_mir_const_audited(tcx, eval_env, effective_const, c.span).ok()
+        } else {
+            None
         };
         if let Some(cv) = cv_opt {
             match cv {
