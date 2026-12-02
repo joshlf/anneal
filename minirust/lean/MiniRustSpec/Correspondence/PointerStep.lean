@@ -4508,16 +4508,23 @@ theorem evalStmt_retag_ref_local (s : MachineState) (decls : List LocalDecl)
           rw [hfd] at hfa
           dsimp only at hfa
           have hdk := hFindDeclKind decls k dt hk hfd
-          cases hl : Layout.LayoutTable.lookup layouts dt.layoutIdx with
-          | none =>
-            rw [hl] at hfa
+          cases hps : MirSemantics.isPrimitiveScalarKind k with
+          | true =>
+            rw [hps] at hfa
             injection hfa with hdt; subst hdt; exact hdk
-          | some l =>
-            rw [hl] at hfa
+          | false =>
+            rw [hps] at hfa
             dsimp only at hfa
-            cases hph : MirSemantics.layoutHasParamPlaceholder layouts l with
-            | true => rw [hph] at hfa; simp at hfa
-            | false => rw [hph] at hfa; injection hfa with hdt; subst hdt; exact hdk
+            cases hl : Layout.LayoutTable.lookup layouts dt.layoutIdx with
+            | none =>
+              rw [hl] at hfa
+              injection hfa with hdt; subst hdt; exact hdk
+            | some l =>
+              rw [hl] at hfa
+              dsimp only at hfa
+              cases hph : MirSemantics.layoutHasParamPlaceholder layouts l with
+              | true => rw [hph] at hfa; simp at hfa
+              | false => rw [hph] at hfa; injection hfa with hdt; subst hdt; exact hdk
     have hptInt : (∃ w, pointee = .uint w) ∨ (∃ w, pointee = .int w) := by
       cases pointee with
       | uint w => exact Or.inl ⟨w, rfl⟩
@@ -4531,26 +4538,40 @@ theorem evalStmt_retag_ref_local (s : MachineState) (decls : List LocalDecl)
       unfold MirSemantics.resolveProjectedTyResolved at htp
       simp only [MirSemantics.pointeeTyOf, htk] at htp
       split at htp
-      · simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
-        subst htp
-        first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩
+      · cases hfa : MirSemantics.findDeclOrContainerElemTyWithKind? decls layouts _ with
+        | some dt =>
+          rw [hfa] at htp
+          simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
+          subst htp
+          have hdk := hFindAnyKind _ dt (by first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩) hfa
+          rw [hdk]
+          first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩
+        | none =>
+          rw [hfa] at htp
+          simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
+          subst htp
+          first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩
       · split at htp
         · simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
           subst htp
           first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩
-        · cases hfa : MirSemantics.findDeclOrContainerElemTyWithKind? decls layouts _ with
-          | some dt =>
-            rw [hfa] at htp
-            simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
+        · split at htp
+          · simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
             subst htp
-            have hdk := hFindAnyKind _ dt (by first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩) hfa
-            rw [hdk]
             first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩
-          | none =>
-            rw [hfa] at htp
-            simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
-            subst htp
-            first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩)
+          · cases hfa : MirSemantics.findDeclOrContainerElemTyWithKind? decls layouts _ with
+            | some dt =>
+              rw [hfa] at htp
+              simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
+              subst htp
+              have hdk := hFindAnyKind _ dt (by first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩) hfa
+              rw [hdk]
+              first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩
+            | none =>
+              rw [hfa] at htp
+              simp only [MirSemantics.resolveProjectedTyResolved, Option.some.injEq] at htp
+              subst htp
+              first | exact Or.inl ⟨w, rfl⟩ | exact Or.inr ⟨w, rfl⟩)
   refine ⟨fun ptrVal entry hi hoff0 hlk hndis hrub => ?_, fun hu => ?_⟩
   · have hi_lt : i < s.frame.locals.length := (List.getElem?_eq_some_iff.mp hi).1
     rcases di with ⟨dmut, ⟨dkind, dlay⟩, dname⟩

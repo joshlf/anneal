@@ -710,6 +710,72 @@ def diamondSymMsJoin (c : Bool) (x y : Nat) : MachineState :=
              perm := .reservedFrz false }]
         nextTag := 2 } }
 
+private theorem diamond_symbolic_sound_false (x y : Nat) (hx : x < 256 ^ 4) (hy : y < 256 ^ 4) :
+    let ms0 :=
+      initMachineState diamondBody [.scalar ⟨0, 1⟩, .scalar ⟨x, 4⟩, .scalar ⟨y, 4⟩]
+    Anneal.PureMirExec.runMirToBlock diamondBody 3 ms0 =
+      .reached (diamondSymMsJoin false x y) ∧
+    mirStateRel tagOfLoan [(0, 4, [1])]
+      (diamondSymStJoin false x y) (diamondSymMsJoin false x y) ∧
+    Anneal.MirFuelFree.MirWpConverges diamondBody ms0
+      (LiftedMirPost tagOfLoan (fun out =>
+        out.ret = .pair (zipStdVal (.symBool false) (.nat 50) (.nat x))
+          (zipStdVal (.symBool false) (.nat y) (.nat 50)))) := by
+  intro ms0
+  refine ⟨rfl, ?_, ?_⟩
+  · exact ⟨⟨⟨trivial, trivial⟩,
+      ⟨⟨rfl, ⟨_, rfl, .choiceFalse (.nat hy)⟩, ⟨_, rfl, rfl, rfl, rfl⟩⟩, trivial⟩⟩,
+     mirLocalsRel_of_localsRefine
+      ⟨fun _ => ⟨_, rfl, .choiceFalse (.symBool false)⟩,
+       fun _ => ⟨_, rfl, .choiceFalse (.nat hx)⟩,
+       fun _ => ⟨_, rfl, .choiceFalse (.nat hy)⟩, (fun h => nomatch h),
+       fun _ => ⟨_, rfl, .ref rfl rfl rfl⟩, trivial⟩⟩
+  · exact mir_pure_lift_sound_of_evalFuel tagOfLoan diamondBody []
+      [⟨.byVal, .symBool false⟩, ⟨.byVal, .nat x⟩, ⟨.byVal, .nat y⟩]
+      diamondPlan (.use (.localSub 3 [])) _ ms0 _
+      (.aggregate 0 [.scalar ⟨x, 4⟩, .scalar ⟨50, 4⟩]) _ 16 []
+      ⟨_, rfl,
+       ⟨⟨trivial, trivial⟩,
+        mirLocalsRel_of_localsRefine
+          ⟨fun _ => ⟨_, rfl, .symBool false⟩,
+           fun _ => ⟨_, rfl, .nat hx⟩,
+           fun _ => ⟨_, rfl, .nat hy⟩, trivial⟩⟩⟩
+      rfl rfl rfl
+      (.pair (.choiceFalse (.nat hx)) (.choiceFalse (.nat (by decide)))) rfl
+
+private theorem diamond_symbolic_sound_true (x y : Nat) (hx : x < 256 ^ 4) (hy : y < 256 ^ 4) :
+    let ms0 :=
+      initMachineState diamondBody [.scalar ⟨1, 1⟩, .scalar ⟨x, 4⟩, .scalar ⟨y, 4⟩]
+    Anneal.PureMirExec.runMirToBlock diamondBody 3 ms0 =
+      .reached (diamondSymMsJoin true x y) ∧
+    mirStateRel tagOfLoan [(0, 4, [0])]
+      (diamondSymStJoin true x y) (diamondSymMsJoin true x y) ∧
+    Anneal.MirFuelFree.MirWpConverges diamondBody ms0
+      (LiftedMirPost tagOfLoan (fun out =>
+        out.ret = .pair (zipStdVal (.symBool true) (.nat 50) (.nat x))
+          (zipStdVal (.symBool true) (.nat y) (.nat 50)))) := by
+  intro ms0
+  refine ⟨rfl, ?_, ?_⟩
+  · exact ⟨⟨⟨trivial, trivial⟩,
+      ⟨⟨rfl, ⟨_, rfl, .choiceTrue (.nat hx)⟩, ⟨_, rfl, rfl, rfl, rfl⟩⟩, trivial⟩⟩,
+     mirLocalsRel_of_localsRefine
+      ⟨fun _ => ⟨_, rfl, .choiceTrue (.symBool true)⟩,
+       fun _ => ⟨_, rfl, .choiceTrue (.nat hx)⟩,
+       fun _ => ⟨_, rfl, .choiceTrue (.nat hy)⟩, (fun h => nomatch h),
+       fun _ => ⟨_, rfl, .ref rfl rfl rfl⟩, trivial⟩⟩
+  · exact mir_pure_lift_sound_of_evalFuel tagOfLoan diamondBody []
+      [⟨.byVal, .symBool true⟩, ⟨.byVal, .nat x⟩, ⟨.byVal, .nat y⟩]
+      diamondPlan (.use (.localSub 3 [])) _ ms0 _
+      (.aggregate 0 [.scalar ⟨50, 4⟩, .scalar ⟨y, 4⟩]) _ 16 []
+      ⟨_, rfl,
+       ⟨⟨trivial, trivial⟩,
+        mirLocalsRel_of_localsRefine
+          ⟨fun _ => ⟨_, rfl, .symBool true⟩,
+           fun _ => ⟨_, rfl, .nat hx⟩,
+           fun _ => ⟨_, rfl, .nat hy⟩, trivial⟩⟩⟩
+      rfl rfl rfl
+      (.pair (.choiceTrue (.nat (by decide))) (.choiceTrue (.nat hy))) rfl
+
 /-- **Test 2 (symbolic-input join realization & adequacy)**: for *all* symbolic
 inputs `c : Bool` and `x, y < 256 ^ 4`, `runMirToBlock diamondBody 3` reaches the
 join block `bb3` in a state satisfying `mirStateRel` against `diamondSymStJoin c x y`
@@ -726,48 +792,9 @@ theorem diamond_symbolic_sound (c : Bool) (x y : Nat) (hx : x < 256 ^ 4) (hy : y
       (LiftedMirPost tagOfLoan (fun out =>
         out.ret = .pair (zipStdVal (.symBool c) (.nat 50) (.nat x))
           (zipStdVal (.symBool c) (.nat y) (.nat 50)))) := by
-  intro ms0
   cases c
-  · refine ⟨rfl, ?_, ?_⟩
-    · exact ⟨⟨⟨trivial, trivial⟩,
-        ⟨⟨rfl, ⟨_, rfl, .choiceFalse (.nat hy)⟩, ⟨_, rfl, rfl, rfl, rfl⟩⟩, trivial⟩⟩,
-       mirLocalsRel_of_localsRefine
-        ⟨fun _ => ⟨_, rfl, .choiceFalse (.symBool false)⟩,
-         fun _ => ⟨_, rfl, .choiceFalse (.nat hx)⟩,
-         fun _ => ⟨_, rfl, .choiceFalse (.nat hy)⟩, (fun h => nomatch h),
-         fun _ => ⟨_, rfl, .ref rfl rfl rfl⟩, trivial⟩⟩
-    · exact mir_pure_lift_sound_of_evalFuel tagOfLoan diamondBody []
-        [⟨.byVal, .symBool false⟩, ⟨.byVal, .nat x⟩, ⟨.byVal, .nat y⟩]
-        diamondPlan (.use (.localSub 3 [])) _ ms0 _
-        (.aggregate 0 [.scalar ⟨x, 4⟩, .scalar ⟨50, 4⟩]) _ 16 []
-        ⟨_, rfl,
-         ⟨⟨trivial, trivial⟩,
-          mirLocalsRel_of_localsRefine
-            ⟨fun _ => ⟨_, rfl, .symBool false⟩,
-             fun _ => ⟨_, rfl, .nat hx⟩,
-             fun _ => ⟨_, rfl, .nat hy⟩, trivial⟩⟩⟩
-        rfl rfl rfl
-        (.pair (.choiceFalse (.nat hx)) (.choiceFalse (.nat (by decide)))) rfl
-  · refine ⟨rfl, ?_, ?_⟩
-    · exact ⟨⟨⟨trivial, trivial⟩,
-        ⟨⟨rfl, ⟨_, rfl, .choiceTrue (.nat hx)⟩, ⟨_, rfl, rfl, rfl, rfl⟩⟩, trivial⟩⟩,
-       mirLocalsRel_of_localsRefine
-        ⟨fun _ => ⟨_, rfl, .choiceTrue (.symBool true)⟩,
-         fun _ => ⟨_, rfl, .choiceTrue (.nat hx)⟩,
-         fun _ => ⟨_, rfl, .choiceTrue (.nat hy)⟩, (fun h => nomatch h),
-         fun _ => ⟨_, rfl, .ref rfl rfl rfl⟩, trivial⟩⟩
-    · exact mir_pure_lift_sound_of_evalFuel tagOfLoan diamondBody []
-        [⟨.byVal, .symBool true⟩, ⟨.byVal, .nat x⟩, ⟨.byVal, .nat y⟩]
-        diamondPlan (.use (.localSub 3 [])) _ ms0 _
-        (.aggregate 0 [.scalar ⟨50, 4⟩, .scalar ⟨y, 4⟩]) _ 16 []
-        ⟨_, rfl,
-         ⟨⟨trivial, trivial⟩,
-          mirLocalsRel_of_localsRefine
-            ⟨fun _ => ⟨_, rfl, .symBool true⟩,
-             fun _ => ⟨_, rfl, .nat hx⟩,
-             fun _ => ⟨_, rfl, .nat hy⟩, trivial⟩⟩⟩
-        rfl rfl rfl
-        (.pair (.choiceTrue (.nat (by decide))) (.choiceTrue (.nat hy))) rfl
+  · exact diamond_symbolic_sound_false x y hx hy
+  · exact diamond_symbolic_sound_true x y hx hy
 
 /-! ### Test 2b: Block-for-Block Diamond Simulation (`BlockCfg` ↔ live MIR blocks) -/
 

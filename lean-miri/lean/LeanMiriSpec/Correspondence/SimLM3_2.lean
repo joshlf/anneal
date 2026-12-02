@@ -918,18 +918,25 @@ private theorem findDeclOrContainerElemTyWithKind?_prim_kind₂ {ld : List Local
       rw [hf1] at hf
       dsimp only [] at hf
       have hdk := findDeclTyWithKind?_prim_kind₂ h hf1
-      cases hl : LayoutTable.lookup ly dt.layoutIdx with
-      | none =>
-        rw [hl] at hf
+      cases hps : isPrimitiveScalarKind pk with
+      | true =>
+        rw [hps] at hf
         injection hf with h1; rw [← h1]; exact hdk
-      | some l =>
-        rw [hl] at hf
+      | false =>
+        rw [hps] at hf
         dsimp only [] at hf
-        cases hph : layoutHasParamPlaceholder ly l with
-        | true => rw [hph] at hf; cases hf
-        | false =>
-          rw [hph] at hf
+        cases hl : LayoutTable.lookup ly dt.layoutIdx with
+        | none =>
+          rw [hl] at hf
           injection hf with h1; rw [← h1]; exact hdk
+        | some l =>
+          rw [hl] at hf
+          dsimp only [] at hf
+          cases hph : layoutHasParamPlaceholder ly l with
+          | true => rw [hph] at hf; cases hf
+          | false =>
+            rw [hph] at hf
+            injection hf with h1; rw [← h1]; exact hdk
 
 theorem placeTyResolved_deref_safeRef_prim
     {ld : List LocalDecl} {layouts : LayoutTable} {refIdx : Local} {refDecl : LocalDecl}
@@ -956,14 +963,20 @@ theorem placeTyResolved_deref_safeRef_prim
   unfold resolveProjectedTyResolved pointeeTyOf
   dsimp only []
   split
-  · exact ⟨_, rfl, rfl⟩
+  · cases hf : findDeclOrContainerElemTyWithKind? ld layouts pk with
+    | some dTy =>
+      exact ⟨dTy, rfl, findDeclOrContainerElemTyWithKind?_prim_kind₂ hprim hf⟩
+    | none =>
+      exact ⟨_, rfl, rfl⟩
   · split
     · exact ⟨_, rfl, rfl⟩
-    · cases hf : findDeclOrContainerElemTyWithKind? ld layouts pk with
-      | some dTy =>
-        exact ⟨dTy, rfl, findDeclOrContainerElemTyWithKind?_prim_kind₂ hprim hf⟩
-      | none =>
-        exact ⟨_, rfl, rfl⟩
+    · split
+      · exact ⟨_, rfl, rfl⟩
+      · cases hf : findDeclOrContainerElemTyWithKind? ld layouts pk with
+        | some dTy =>
+          exact ⟨dTy, rfl, findDeclOrContainerElemTyWithKind?_prim_kind₂ hprim hf⟩
+        | none =>
+          exact ⟨_, rfl, rfl⟩
 
 theorem StateRelLM3_2.alloc_target_init_scalar
     {body : CapturedMir} {s : MachineState} {m : AnnealStepState}

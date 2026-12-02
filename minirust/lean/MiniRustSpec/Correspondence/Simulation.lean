@@ -4452,14 +4452,19 @@ private theorem findDeclOrContainerElemTyWithKind?_intKind
     | some dt =>
       rw [hf] at h
       dsimp only at h
-      cases hl : Layout.LayoutTable.lookup layouts dt.layoutIdx with
-      | none => rw [hl] at h; simp only [Option.some.injEq] at h; subst h; exact hd decls hf
-      | some l =>
-        rw [hl] at h
+      cases hps : MirSemantics.isPrimitiveScalarKind ek with
+      | true => rw [hps] at h; simp only [Option.some.injEq] at h; subst h; exact hd decls hf
+      | false =>
+        rw [hps] at h
         dsimp only at h
-        cases hph : MirSemantics.layoutHasParamPlaceholder layouts l with
-        | true => rw [hph] at h; simp at h
-        | false => rw [hph] at h; simp only [Option.some.injEq] at h; subst h; exact hd decls hf
+        cases hl : Layout.LayoutTable.lookup layouts dt.layoutIdx with
+        | none => rw [hl] at h; simp only [Option.some.injEq] at h; subst h; exact hd decls hf
+        | some l =>
+          rw [hl] at h
+          dsimp only at h
+          cases hph : MirSemantics.layoutHasParamPlaceholder layouts l with
+          | true => rw [hph] at h; simp at h
+          | false => rw [hph] at h; simp only [Option.some.injEq] at h; subst h; exact hd decls hf
     | none => rw [hf] at h; exact hc decls h
 
 private theorem resolveProjectedTyResolved_allFields_kind

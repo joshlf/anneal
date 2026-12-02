@@ -3438,7 +3438,6 @@ def isHomogeneousUntypedFields : List Value → Bool
 Test whether any layout index in `fieldIdxs` references a `TypeLayout` in
 `layouts` satisfying `check` (helper for `layoutHasParamPlaceholderAux`).
 -/
-@[reducible]
 def anyFieldLayoutSatisfies
     (layouts : LayoutTable)
     (check : TypeLayout → Bool) :
@@ -3463,7 +3462,6 @@ synthesized by `lower_parametric_compound_layout`). Concrete non-placeholder
 `T`) are not themselves placeholders because their own size and alignment do
 not depend on `fieldLayouts`.
 -/
-@[reducible]
 def layoutHasParamPlaceholderAux
     (layouts : LayoutTable) :
     Nat → TypeLayout → Bool
@@ -3492,7 +3490,6 @@ types interned at depth below `16`. A placeholder more than `16` steps below
 `l` is not detected: `l` is then treated as concrete, and its synthesized size
 `0` is used as a real size.
 -/
-@[reducible]
 def layoutHasParamPlaceholder (layouts : LayoutTable) (l : TypeLayout) : Bool :=
   layoutHasParamPlaceholderAux layouts 16 l
 
@@ -3598,7 +3595,6 @@ exactly one in-range non-placeholder `fieldLayouts` entry. Every other entry
 yields `.none`, so a synthesized `layoutIdx` or generic placeholder never adopts
 an unrelated or uninstantiated layout.
 -/
-@[reducible]
 def slicePtrElemLayoutIdx? (layouts : LayoutTable) (ptrTy : Ty) : Option Nat :=
   match ptrTy.kind with
   | .ref _ (.slice _) | .rawPtr _ (.slice _) =>
@@ -3634,7 +3630,6 @@ because children are interned before their enclosing pointer) as its single
 false`, pointer width `layoutPointerBytes layouts`, `FieldsShape.primitive`,
 and one in-range non-placeholder `fieldLayouts` index.
 -/
-@[reducible]
 def thinPtrPointeeLayoutIdx? (layouts : LayoutTable) (ptrTy : Ty) : Option Nat :=
   match ptrTy.kind with
   | .ref _ pointee | .rawPtr _ pointee =>
@@ -3663,7 +3658,6 @@ Test whether a concrete (non-placeholder) `TypeLayout` `l` is structurally
 compatible with `kind` as a candidate layout when checking uniqueness across
 `localDecls`.
 -/
-@[reducible]
 def layoutCompatibleForKindCandidate
     (layouts : LayoutTable)
     (kind : RigidTy)
@@ -3699,7 +3693,6 @@ slice fat-pointer element `fieldLayouts`, or resolved thin-pointer pointee
 `fieldLayouts`), rejecting placeholder layouts (`layoutHasParamPlaceholder`) and
 structurally incompatible entries.
 -/
-@[reducible]
 def declCandidateLayoutIdx?
     (layouts : LayoutTable)
     (kind : RigidTy)
@@ -3745,7 +3738,6 @@ every matching declaration agrees on `idx`, and `.some .none` if two
 declarations disagree (for example two const-generic instantiations `Buf<0>`
 and `Buf<16>` whose `RigidTy.adt` kinds coincide).
 -/
-@[reducible]
 def uniqueKindLayoutIdxAux
     (layouts : LayoutTable)
     (kind : RigidTy)
@@ -3755,37 +3747,38 @@ def uniqueKindLayoutIdxAux
   | decl :: rest =>
     match acc with
     | .some .none => .some .none
-    | _ =>
-      let nextAcc : Option (Option Nat) :=
-        match declCandidateLayoutIdx? layouts kind decl with
-        | .none => acc
-        | .some idx =>
-          match acc with
-          | .none => .some (.some idx)
-          | .some (.some prevIdx) =>
-            match Nat.beq prevIdx idx with
-            | true => .some (.some prevIdx)
-            | false => .some .none
-          | .some .none => .some .none
-      uniqueKindLayoutIdxAux layouts kind nextAcc rest
+    | .none =>
+      match declCandidateLayoutIdx? layouts kind decl with
+      | .none => uniqueKindLayoutIdxAux layouts kind .none rest
+      | .some idx => uniqueKindLayoutIdxAux layouts kind (.some (.some idx)) rest
+    | .some (.some prevIdx) =>
+      match declCandidateLayoutIdx? layouts kind decl with
+      | .none => uniqueKindLayoutIdxAux layouts kind (.some (.some prevIdx)) rest
+      | .some idx =>
+        match Nat.beq prevIdx idx with
+        | true => uniqueKindLayoutIdxAux layouts kind (.some (.some prevIdx)) rest
+        | false => .some .none
 
 /--
 `true` when two declarations in `localDecls` name distinct concrete layout
 indices for the same `RigidTy` kind `kind` (preventing kind-equality layout
-reuse across distinct const-generic ADT instantiations).
+reuse across distinct const-generic ADT instantiations). Primitive scalar kinds
+never carry const-generic parameters and short-circuit to `false`.
 -/
-@[reducible]
 def kindHasAmbiguousLayout
     (localDecls : List LocalDecl)
     (layouts : LayoutTable)
     (kind : RigidTy) :
     Bool :=
-  match layouts.entries with
-  | .nil => false
-  | _ :: _ =>
-    match uniqueKindLayoutIdxAux layouts kind .none localDecls with
-    | .some .none => true
-    | _ => false
+  match isPrimitiveScalarKind kind with
+  | true => false
+  | false =>
+    match layouts.entries with
+    | .nil => false
+    | _ :: _ =>
+      match uniqueKindLayoutIdxAux layouts kind .none localDecls with
+      | .some .none => true
+      | _ => false
 
 /--
 Search `localDecls` for an array or slice declaration whose element kind
@@ -3793,7 +3786,6 @@ structurally matches `kind` and whose `TypeLayout` in `layouts` records a
 non-placeholder element layout index `flIdx :: _`, returning
 `{ kind := kind, layoutIdx := flIdx }`.
 -/
-@[reducible]
 def findContainerElemTyWithKind?
     (layouts : LayoutTable) :
     List LocalDecl → RigidTy → Option Ty
@@ -3827,7 +3819,6 @@ Look up `kind` in `localDecls` first by exact `LocalDecl` match
 ambiguous layouts across `localDecls` (distinct const-generic ADT
 instantiations) or resolves to an uninstantiated generic placeholder slot.
 -/
-@[reducible]
 def findDeclOrContainerElemTyWithKind?
     (localDecls : List LocalDecl)
     (layouts : LayoutTable)
@@ -3838,18 +3829,20 @@ def findDeclOrContainerElemTyWithKind?
   | false =>
     match findDeclTyWithKind? localDecls kind with
     | .some declTy =>
-      match LayoutTable.lookup layouts declTy.layoutIdx with
-      | .some l =>
-        match layoutHasParamPlaceholder layouts l with
-        | true => .none
-        | false => .some declTy
-      | .none => .some declTy
+      match isPrimitiveScalarKind kind with
+      | true => .some declTy
+      | false =>
+        match LayoutTable.lookup layouts declTy.layoutIdx with
+        | .some l =>
+          match layoutHasParamPlaceholder layouts l with
+          | true => .none
+          | false => .some declTy
+        | .none => .some declTy
     | .none => findContainerElemTyWithKind? layouts localDecls kind
 
 /--
 Helper for `findSlicePtrElemTyWithKind?` walking `localDecls`.
 -/
-@[reducible]
 def findSlicePtrElemTyWithKindAux
     (layouts : LayoutTable) :
     List LocalDecl → RigidTy → Option Ty
@@ -3882,7 +3875,6 @@ through an array or slice typed declaration: a body that receives `&[T]` without
 declaring a local of type `T` or `[T; N]` still names the layout of `T` this
 way.
 -/
-@[reducible]
 def findSlicePtrElemTyWithKind?
     (layouts : LayoutTable)
     (localDecls : List LocalDecl)
@@ -3895,7 +3887,6 @@ def findSlicePtrElemTyWithKind?
 /--
 Helper for `findThinPtrPointeeTyWithKind?` walking `localDecls`.
 -/
-@[reducible]
 def findThinPtrPointeeTyWithKindAux
     (layouts : LayoutTable) :
     List LocalDecl → RigidTy → Option Ty
@@ -3928,7 +3919,6 @@ Complements `findDeclOrContainerElemTyWithKind?` and
 without declaring a local of type `T` or `[T; N]` still names the layout of `T`
 (including when `T` is interned at `entries[0]`).
 -/
-@[reducible]
 def findThinPtrPointeeTyWithKind?
     (layouts : LayoutTable)
     (localDecls : List LocalDecl)
@@ -3946,7 +3936,6 @@ enclosing pointer declaration itself has a resolved non-zero `layoutIdx`, its
 `fieldLayouts` entry is capture-assigned even when it equals `0`. Fails closed
 (`.none`) when `kind` has ambiguous layouts across `localDecls`.
 -/
-@[reducible]
 def findPtrOrSliceTargetLayout?
     (localDecls : List LocalDecl)
     (layouts : LayoutTable)
@@ -3967,7 +3956,6 @@ reference pointee `fieldLayouts`), including entries interned at index `0`.
 Fails closed (`.none`) on ambiguous const-generic ADT layouts or uninstantiated
 generic placeholder slots.
 -/
-@[reducible]
 def findTrustedLayoutForKind?
     (localDecls : List LocalDecl)
     (layouts : LayoutTable)
@@ -4204,28 +4192,31 @@ def resolveProjectedTyResolved
     match pointeeTyOf baseTy with
     | .some { kind := inner, .. } =>
       let innerTy : Ty :=
-        match thinPtrPointeeLayoutIdx? layouts baseTy with
-        | .some flIdx => { kind := inner, layoutIdx := flIdx }
-        | .none =>
-          let hasPlaceholderPointee : Bool :=
-            match
-              isUnresolvedLayoutIdx layouts baseTy.layoutIdx,
-              LayoutTable.lookup layouts baseTy.layoutIdx
-            with
-            | false, .some { size := pSz, fields := .primitive, fieldLayouts := flIdx :: .nil, .. } =>
-              match
-                Nat.beq pSz.bytes (layoutPointerBytes layouts),
-                LayoutTable.lookup layouts flIdx
-              with
-              | true, .some fl => layoutHasParamPlaceholder layouts fl
-              | _, _ => false
-            | _, _ => false
-          match hasPlaceholderPointee with
-          | true => { kind := inner, layoutIdx := unresolvedLayoutIdx layouts }
-          | false =>
-            match findDeclOrContainerElemTyWithKind? localDecls layouts inner with
-            | .some declTy => declTy
-            | .none => { kind := inner, layoutIdx := synthKindLayoutIdx layouts inner }
+        match isUnresolvedLayoutIdx layouts baseTy.layoutIdx with
+        | true =>
+          match findDeclOrContainerElemTyWithKind? localDecls layouts inner with
+          | .some declTy => declTy
+          | .none => { kind := inner, layoutIdx := synthKindLayoutIdx layouts inner }
+        | false =>
+          match thinPtrPointeeLayoutIdx? layouts baseTy with
+          | .some flIdx => { kind := inner, layoutIdx := flIdx }
+          | .none =>
+            let hasPlaceholderPointee : Bool :=
+              match LayoutTable.lookup layouts baseTy.layoutIdx with
+              | .some { size := pSz, fields := .primitive, fieldLayouts := flIdx :: .nil, .. } =>
+                match
+                  Nat.beq pSz.bytes (layoutPointerBytes layouts),
+                  LayoutTable.lookup layouts flIdx
+                with
+                | true, .some fl => layoutHasParamPlaceholder layouts fl
+                | _, _ => false
+              | _ => false
+            match hasPlaceholderPointee with
+            | true => { kind := inner, layoutIdx := unresolvedLayoutIdx layouts }
+            | false =>
+              match findDeclOrContainerElemTyWithKind? localDecls layouts inner with
+              | .some declTy => declTy
+              | .none => { kind := inner, layoutIdx := synthKindLayoutIdx layouts inner }
       resolveProjectedTyResolved localDecls layouts innerTy rest
     | .none => .none
   | .index _ :: rest =>
@@ -4339,7 +4330,6 @@ Helper for `findArrayElemStrideAndAlign?` scanning all array/slice declarations
 in `localDecls` whose element kind matches `kind`, failing closed (`.some .none`)
 if two matching declarations disagree on `(stride.bytes, align)`.
 -/
-@[reducible]
 def findArrayElemStrideAndAlignAux
     (layouts : LayoutTable)
     (kind : RigidTy)
@@ -4349,7 +4339,7 @@ def findArrayElemStrideAndAlignAux
   | decl :: rest =>
     match acc with
     | .some .none => .some .none
-    | _ =>
+    | acc' =>
       let candOpt : Option (Nat × Nat) :=
         let elemKindOpt : Option RigidTy :=
           match decl.ty.kind with
@@ -4379,18 +4369,17 @@ def findArrayElemStrideAndAlignAux
                 | _ => .none
             | .none => .none
         | .none => .none
-      let nextAcc : Option (Option (Nat × Nat)) :=
-        match candOpt with
-        | .none => acc
-        | .some (s, a) =>
-          match acc with
-          | .none => .some (.some (s, a))
-          | .some (.some (ps, pa)) =>
-            match Bool.and (Nat.beq ps s) (Nat.beq pa a) with
-            | true => .some (.some (ps, pa))
-            | false => .some .none
-          | .some .none => .some .none
-      findArrayElemStrideAndAlignAux layouts kind nextAcc rest
+      match acc', candOpt with
+      | .none, .none => findArrayElemStrideAndAlignAux layouts kind .none rest
+      | .none, .some (s, a) =>
+        findArrayElemStrideAndAlignAux layouts kind (.some (.some (s, a))) rest
+      | .some (.some (ps, pa)), .none =>
+        findArrayElemStrideAndAlignAux layouts kind (.some (.some (ps, pa))) rest
+      | .some (.some (ps, pa)), .some (s, a) =>
+        match Bool.and (Nat.beq ps s) (Nat.beq pa a) with
+        | true => findArrayElemStrideAndAlignAux layouts kind (.some (.some (ps, pa))) rest
+        | false => .some .none
+      | .some .none, _ => .some .none
 
 /--
 Search `localDecls` for an array or slice declaration whose element kind
